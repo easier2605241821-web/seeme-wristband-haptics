@@ -312,6 +312,9 @@ def collect(
     if protocol == "calibration":
         cues = _build_calibration_schedule()
         cue_desc = "「哔哔」=动下一根手指 | 「嘟」=停放松"
+    elif protocol == "rest":
+        cues = []
+        cue_desc = "静息版：全程完全放松静止，不发出动作提示音"
     else:
         cues = _build_cue_schedule(duration)
         cue_desc = "低音=放松 | 双高音=握拳 | N声短哔=第N根手指捏"
@@ -319,6 +322,8 @@ def collect(
     if cues:
         print(f"🔔 动作提示音已就绪（{len(cues)} 个节点）：")
         print(f"   {cue_desc}")
+    elif protocol == "rest":
+        print(f"😌 {cue_desc}")
 
     print(f"🎯 开始采集，时长 {duration}s，按 Ctrl+C 提前结束…")
     print(f"   采集中的 EMG 数据先缓存，{duration * 0.3:.0f}s 后用前 30% 做基线校准\n")
@@ -551,8 +556,8 @@ def main():
                         help="采集时长(秒)。standard 默认 20；calibration 固定 45，忽略此参数")
     parser.add_argument("--delay", type=float, default=3.0, help="开始前倒计时(秒)，默认 3")
     parser.add_argument("--name", type=str, default="trial_001", help="输出文件名前缀")
-    parser.add_argument("--protocol", type=str, default="standard", choices=["standard", "calibration"],
-                        help="采集协议: standard=通用动作 / calibration=逐通道标定(五指依次单独动)")
+    parser.add_argument("--protocol", type=str, default="standard", choices=["standard", "calibration", "rest"],
+                        help="采集协议: standard=通用动作 / calibration=逐通道标定 / rest=静息基线(全程放松不动)")
     parser.add_argument("--output-dir", type=str, default=None, help="输出目录，默认 01_采集/data/")
     parser.add_argument("--list-ports", action="store_true", help="列出所有可用串口后退出")
     args = parser.parse_args()
@@ -580,9 +585,11 @@ def main():
     else:
         output_dir = Path(args.output_dir)
 
-    # 确定采集时长：标定协议固定 45s（5s基线 + 5轮×8s），忽略 --duration
+    # 确定采集时长：标定固定 45s、静息固定 30s，均忽略 --duration
     if args.protocol == "calibration":
         duration = 45.0
+    elif args.protocol == "rest":
+        duration = 30.0
     else:
         duration = args.duration if args.duration is not None else 20.0
 
