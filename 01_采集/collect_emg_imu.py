@@ -210,9 +210,9 @@ def _play_action_cue(action: str) -> None:
 
     def _play() -> None:
         with _beep_lock:
-            if action == "rest":
+            if action in ("rest", "stop"):
                 winsound.Beep(440, 350)
-            elif action == "grip":
+            elif action in ("grip", "go"):
                 winsound.Beep(1760, 170)
                 time.sleep(0.10)
                 winsound.Beep(1760, 170)
@@ -245,12 +245,29 @@ def _build_cue_schedule(duration: float) -> list[tuple[float, str]]:
     return [(t, a) for t, a in cues if t < duration]
 
 
+def _build_calibration_schedule(duration: float) -> list[tuple[float, str]]:
+    """逐通道标定时刻表：5 根手指依次单独动，每根「动5s + 停3s」，前5s基线放松。
+
+    音调只有两种（比标准版简单，去掉了「数 N 声」）：
+      「哔哔」两连高音 = 动下一根手指（拇指→食指→中指→无名→小指，顺序自动顺延，不用数）
+      「嘟」低音     = 停、完全放松
+    以 45 秒标准版为基准等比缩放：5s 基线 + 5 轮 × (5s 动 + 3s 停)。
+    """
+    base = duration / 45.0 if duration > 0 else 1.0
+    cues = []
+    for i in range(5):
+        cues.append(((5 + i * 8) * base, "go"))        # 动下一根手指
+        cues.append(((5 + i * 8 + 5) * base, "stop"))  # 停、放松
+    return [(t, a) for t, a in cues if t < duration]
+
+
 def collect(
     port: str,
     duration: float,
     output_dir: Path,
     name: str,
     delay: float = 3.0,
+    protocol: str = "standard",
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -293,11 +310,16 @@ def collect(
     imu_count = 0
 
     # ── 动作提示音时刻表 ──
-    cues = _build_cue_schedule(duration)
+    if protocol == "calibration":
+        cues = _build_calibration_schedule(duration)
+        cue_desc = "「哔哔」=动下一根手指 | 「嘟」=停放松"
+    else:
+        cues = _build_cue_schedule(duration)
+        cue_desc = "低音=放松 | 双高音=握拳 | N声短哔=第N根手指捏"
     cue_idx = 0
     if cues:
         print(f"🔔 动作提示音已就绪（{len(cues)} 个节点）：")
-        print(f"   低音=放松 | 双高音=握拳 | N声短哔=第N根手指捏")
+        print(f"   {cue_desc}")
 
     print(f"🎯 开始采集，时长 {duration}s，按 Ctrl+C 提前结束…")
     print(f"   采集中的 EMG 数据先缓存，{duration * 0.3:.0f}s 后用前 30% 做基线校准\n")
@@ -529,6 +551,8 @@ def main():
     parser.add_argument("--duration", type=float, default=20.0, help="采集时长(秒)，默认 20")
     parser.add_argument("--delay", type=float, default=3.0, help="开始前倒计时(秒)，默认 3")
     parser.add_argument("--name", type=str, default="trial_001", help="输出文件名前缀")
+    parser.add_argument("--protocol", type=str, default="standard", choices=["standard", "calibration"],
+                        help="采集协议: standard=通用动作 / calibration=逐通道标定(五指依次单独动)")
     parser.add_argument("--output-dir", type=str, default=None, help="输出目录，默认 01_采集/data/")
     parser.add_argument("--list-ports", action="store_true", help="列出所有可用串口后退出")
     args = parser.parse_args()
@@ -556,7 +580,7 @@ def main():
     else:
         output_dir = Path(args.output_dir)
 
-    collect(port=port, duration=args.duration, output_dir=output_dir, name=args.name, delay=args.delay)
+    collect(port=port, duration=args.duration, output_dir=output_dir, name=args.name, delay=args.delay, protocol=args.protocol)
 
 
 if __name__ == "__main__":
