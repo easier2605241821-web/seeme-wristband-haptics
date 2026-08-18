@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import csv
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -191,6 +192,59 @@ def auto_detect_port() -> str | None:
     return None
 
 
+# ═══════════════════════════════════════════════════════════════════
+# 动作提示音（音频引导：让用户听着声音做动作，无需看屏幕掐秒）
+# ═══════════════════════════════════════════════════════════════════
+# 音调约定：
+#   低音(440Hz 长音)   = 放松、静止
+#   双高音(1760Hz×2)   = 用力握拳
+#   N 声短哔(2093Hz)   = 第 N 根手指用力捏（1=拇指 … 5=小指）
+
+_beep_lock = threading.Lock()
+
+
+def _play_action_cue(action: str) -> None:
+    """后台线程播放动作提示音，不阻塞串口读取（避免阻塞导致丢帧）"""
+    if not winsound:
+        return
+
+    def _play() -> None:
+        with _beep_lock:
+            if action == "rest":
+                winsound.Beep(440, 350)
+            elif action == "grip":
+                winsound.Beep(1760, 170)
+                time.sleep(0.10)
+                winsound.Beep(1760, 170)
+            elif action.startswith("finger"):
+                n = int(action[len("finger"):])
+                for _ in range(n):
+                    winsound.Beep(2093, 80)
+                    time.sleep(0.09)
+
+    threading.Thread(target=_play, daemon=True).start()
+
+
+def _build_cue_schedule(duration: float) -> list[tuple[float, str]]:
+    """根据采集时长生成动作提示音时刻表（相对采集开始，单位秒）。
+
+    以 30 秒标准版为基准等比缩放：前 30% 放松基线 → 握拳 → 放松 →
+    五指逐个捏 → 放松余量。落在时长外的提示自动裁掉。
+    """
+    base = duration / 30.0 if duration > 0 else 1.0
+    cues = [
+        (9.0 * base, "grip"),
+        (13.0 * base, "rest"),
+        (15.0 * base, "finger1"),
+        (16.0 * base, "finger2"),
+        (17.0 * base, "finger3"),
+        (18.0 * base, "finger4"),
+        (19.0 * base, "finger5"),
+        (20.0 * base, "rest"),
+    ]
+    return [(t, a) for t, a in cues if t < duration]
+
+
 def collect(
     port: str,
     duration: float,
@@ -237,6 +291,13 @@ def collect(
     frame_count = 0
     emg_count = 0
     imu_count = 0
+
+    # ── 动作提示音时刻表 ──
+    cues = _build_cue_schedule(duration)
+    cue_idx = 0
+    if cues:
+        print(f"🔔 动作提示音已就绪（{len(cues)} 个节点）：")
+        print(f"   低音=放松 | 双高音=握拳 | N声短哔=第N根手指捏")
 
     print(f"🎯 开始采集，时长 {duration}s，按 Ctrl+C 提前结束…")
     print(f"   采集中的 EMG 数据先缓存，{duration * 0.3:.0f}s 后用前 30% 做基线校准\n")
@@ -300,6 +361,14 @@ def collect(
                 # 30% 进度时自动校准
                 if not emg_proc.calibrated and len(emg_list) >= max(duration * EXPECTED_HZ * 0.3, 100):
                     emg_proc.calibrate(np.array(emg_list))
+
+            # 到点触发动作提示音（每轮都检查，保证到点即响）
+            now_elapsed = time.time() - start_time
+            while cue_idx < len(cues) and now_elapsed >= cues[cue_idx][0]:
+                cue_time, action = cues[cue_idx]
+                _play_action_cue(action)
+                print(f"  🔔 [{cue_time:.0f}s] {action}")
+                cue_idx += 1
 
             # 每秒打印一次状态
             if time.time() - last_print >= 1.0:
