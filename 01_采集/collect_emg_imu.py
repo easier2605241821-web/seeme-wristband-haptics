@@ -210,9 +210,9 @@ def _play_action_cue(action: str) -> None:
 
     def _play() -> None:
         with _beep_lock:
-            if action in ("rest", "stop"):
+            if action in ("rest", "stop", "放松"):
                 winsound.Beep(440, 350)
-            elif action in ("grip", "go"):
+            elif action in ("grip", "go", "握拳", "张手", "拇指捏", "抬腕"):
                 winsound.Beep(1760, 170)
                 time.sleep(0.10)
                 winsound.Beep(1760, 170)
@@ -257,6 +257,27 @@ def _build_calibration_schedule() -> list[tuple[float, str]]:
     for i in range(5):
         cues.append((5 + i * 8, "go"))        # 动下一根手指
         cues.append((5 + i * 8 + 5, "stop"))  # 停、放松
+    return cues
+
+
+def _build_gross_schedule() -> list[tuple[float, str]]:
+    """整手大动作时刻表（固定 48 秒，不随 duration 缩放）。
+
+    目的：替代逐指标定——用 4 个整手参与的自然大动作，一次性验证 8 通道是否全部
+    有响应（尤其「握拳」会同时激活全部指屈肌，相当于一次通道存活检查）。
+
+    动作顺序固定：握拳 → 张手 → 拇指捏 → 抬腕。
+    音调与标定版一致（只有两种，无需数数）：
+      「哔哔」两连高音 = 做下一个动作（用最大力，咬牙用吃奶的劲）
+      「嘟」低音     = 完全放松
+    固定节奏：8s 静息基线（等启动瞬态过去）+ 4 轮 × (5s 动 + 5s 停) = 48s。
+    """
+    actions = ["握拳", "张手", "拇指捏", "抬腕"]
+    cues = []
+    for i, a in enumerate(actions):
+        t0 = 8 + i * 10
+        cues.append((t0, a))
+        cues.append((t0 + 5, "放松"))
     return cues
 
 
@@ -312,6 +333,9 @@ def collect(
     if protocol == "calibration":
         cues = _build_calibration_schedule()
         cue_desc = "「哔哔」=动下一根手指 | 「嘟」=停放松"
+    elif protocol == "gross":
+        cues = _build_gross_schedule()
+        cue_desc = "「哔哔」=做下一动作(最大力) | 「嘟」=放松\n   动作顺序：①握拳 ②张手 ③拇指捏 ④抬腕（每个用最大力 5 秒）"
     elif protocol == "rest":
         cues = []
         cue_desc = "静息版：全程完全放松静止，不发出动作提示音"
@@ -556,8 +580,8 @@ def main():
                         help="采集时长(秒)。standard 默认 20；calibration 固定 45，忽略此参数")
     parser.add_argument("--delay", type=float, default=3.0, help="开始前倒计时(秒)，默认 3")
     parser.add_argument("--name", type=str, default="trial_001", help="输出文件名前缀")
-    parser.add_argument("--protocol", type=str, default="standard", choices=["standard", "calibration", "rest"],
-                        help="采集协议: standard=通用动作 / calibration=逐通道标定 / rest=静息基线(全程放松不动)")
+    parser.add_argument("--protocol", type=str, default="standard", choices=["standard", "calibration", "gross", "rest"],
+                        help="采集协议: standard=通用动作 / calibration=逐通道标定 / gross=整手大动作(握拳/张手/捏/抬腕) / rest=静息基线(全程放松不动)")
     parser.add_argument("--output-dir", type=str, default=None, help="输出目录，默认 01_采集/data/")
     parser.add_argument("--list-ports", action="store_true", help="列出所有可用串口后退出")
     args = parser.parse_args()
@@ -585,9 +609,11 @@ def main():
     else:
         output_dir = Path(args.output_dir)
 
-    # 确定采集时长：标定固定 45s、静息固定 30s，均忽略 --duration
+    # 确定采集时长：标定固定 45s、大动作固定 48s、静息固定 30s，均忽略 --duration
     if args.protocol == "calibration":
         duration = 45.0
+    elif args.protocol == "gross":
+        duration = 48.0
     elif args.protocol == "rest":
         duration = 30.0
     else:
