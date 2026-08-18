@@ -245,20 +245,19 @@ def _build_cue_schedule(duration: float) -> list[tuple[float, str]]:
     return [(t, a) for t, a in cues if t < duration]
 
 
-def _build_calibration_schedule(duration: float) -> list[tuple[float, str]]:
-    """逐通道标定时刻表：5 根手指依次单独动，每根「动5s + 停3s」，前5s基线放松。
+def _build_calibration_schedule() -> list[tuple[float, str]]:
+    """逐通道标定时刻表（固定 45 秒，不随 duration 缩放）。
 
     音调只有两种（比标准版简单，去掉了「数 N 声」）：
       「哔哔」两连高音 = 动下一根手指（拇指→食指→中指→无名→小指，顺序自动顺延，不用数）
       「嘟」低音     = 停、完全放松
-    以 45 秒标准版为基准等比缩放：5s 基线 + 5 轮 × (5s 动 + 3s 停)。
+    固定节奏：5s 基线放松 + 5 轮 × (5s 动 + 3s 停) = 45s。
     """
-    base = duration / 45.0 if duration > 0 else 1.0
     cues = []
     for i in range(5):
-        cues.append(((5 + i * 8) * base, "go"))        # 动下一根手指
-        cues.append(((5 + i * 8 + 5) * base, "stop"))  # 停、放松
-    return [(t, a) for t, a in cues if t < duration]
+        cues.append((5 + i * 8, "go"))        # 动下一根手指
+        cues.append((5 + i * 8 + 5, "stop"))  # 停、放松
+    return cues
 
 
 def collect(
@@ -311,7 +310,7 @@ def collect(
 
     # ── 动作提示音时刻表 ──
     if protocol == "calibration":
-        cues = _build_calibration_schedule(duration)
+        cues = _build_calibration_schedule()
         cue_desc = "「哔哔」=动下一根手指 | 「嘟」=停放松"
     else:
         cues = _build_cue_schedule(duration)
@@ -548,7 +547,8 @@ def collect(
 def main():
     parser = argparse.ArgumentParser(description="唯理 EMG 腕带数据采集 → HDF5 + CSV + PNG")
     parser.add_argument("--port", type=str, default=None, help="串口号 (如 COM3)，不指定则自动检测")
-    parser.add_argument("--duration", type=float, default=20.0, help="采集时长(秒)，默认 20")
+    parser.add_argument("--duration", type=float, default=None,
+                        help="采集时长(秒)。standard 默认 20；calibration 固定 45，忽略此参数")
     parser.add_argument("--delay", type=float, default=3.0, help="开始前倒计时(秒)，默认 3")
     parser.add_argument("--name", type=str, default="trial_001", help="输出文件名前缀")
     parser.add_argument("--protocol", type=str, default="standard", choices=["standard", "calibration"],
@@ -580,7 +580,13 @@ def main():
     else:
         output_dir = Path(args.output_dir)
 
-    collect(port=port, duration=args.duration, output_dir=output_dir, name=args.name, delay=args.delay, protocol=args.protocol)
+    # 确定采集时长：标定协议固定 45s（5s基线 + 5轮×8s），忽略 --duration
+    if args.protocol == "calibration":
+        duration = 45.0
+    else:
+        duration = args.duration if args.duration is not None else 20.0
+
+    collect(port=port, duration=duration, output_dir=output_dir, name=args.name, delay=args.delay, protocol=args.protocol)
 
 
 if __name__ == "__main__":
