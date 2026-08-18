@@ -20,6 +20,11 @@ import sys
 import time
 from pathlib import Path
 
+try:
+    import winsound  # Windows 音频提示（倒计时/开始/结束 beep）
+except ImportError:  # 非 Windows 平台
+    winsound = None
+
 import h5py
 import matplotlib
 
@@ -191,6 +196,7 @@ def collect(
     duration: float,
     output_dir: Path,
     name: str,
+    delay: float = 3.0,
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -213,6 +219,18 @@ def collect(
 
     # EMG 处理器
     emg_proc = EmgProcessor(n_channels=8)
+
+    # ── 准备倒计时（音频引导，让用户知道何时开始动作）──
+    if delay > 0:
+        print(f"⏱️  {delay:.0f} 秒后开始采集，请摆好姿势、完全放松、保持静止…")
+        for i in range(int(delay), 0, -1):
+            print(f"   {i}…")
+            if winsound:
+                winsound.Beep(880, 150)
+            time.sleep(1)
+        if winsound:
+            winsound.Beep(1320, 500)  # 开始长哔
+        print("   ▶ 开始！")
 
     start_time = time.time()
     last_print = start_time
@@ -298,6 +316,8 @@ def collect(
 
     ser.close()
     elapsed = time.time() - start_time
+    if winsound:
+        winsound.Beep(1320, 400)  # 结束长哔
     print(f"\n✅ 采集结束，{elapsed:.1f}s，EMG={emg_count}帧，IMU={imu_count}帧")
 
     # ── 对齐 EMG 和 IMU 时间轴 ──
@@ -438,6 +458,7 @@ def main():
     parser = argparse.ArgumentParser(description="唯理 EMG 腕带数据采集 → HDF5 + CSV + PNG")
     parser.add_argument("--port", type=str, default=None, help="串口号 (如 COM3)，不指定则自动检测")
     parser.add_argument("--duration", type=float, default=20.0, help="采集时长(秒)，默认 20")
+    parser.add_argument("--delay", type=float, default=3.0, help="开始前倒计时(秒)，默认 3")
     parser.add_argument("--name", type=str, default="trial_001", help="输出文件名前缀")
     parser.add_argument("--output-dir", type=str, default=None, help="输出目录，默认 01_采集/data/")
     parser.add_argument("--list-ports", action="store_true", help="列出所有可用串口后退出")
@@ -466,7 +487,7 @@ def main():
     else:
         output_dir = Path(args.output_dir)
 
-    collect(port=port, duration=args.duration, output_dir=output_dir, name=args.name)
+    collect(port=port, duration=args.duration, output_dir=output_dir, name=args.name, delay=args.delay)
 
 
 if __name__ == "__main__":
