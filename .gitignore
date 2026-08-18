@@ -1,0 +1,18 @@
+# ── Python ──
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# ── 模型权重（来自 ForceBand 官方开源仓库，体积大，需自行复制）──
+04_微调/checkpoints/
+
+# ── 采集数据（持续产生，不入库）──
+01_采集/data/
+
+# ── 其他 ──
+*.log
+.DS_Store
+Thumbs.db
