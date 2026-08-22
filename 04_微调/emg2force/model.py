@@ -1,16 +1,17 @@
-"""Temporal force-prediction model (DINO spectrogram encoder + Transformer).
+"""Temporal FSR-response prediction model (DINO spectrogram encoder + Transformer).
 
 ``BasicTransformer`` is the released architecture: it fuses a DINO EMG
 spectrogram embedding with the raw 18-channel EMG+IMU stream, runs a small
-Transformer encoder, and regresses 5 fingertip forces. It optionally conditions
-on the previous window's last force (``use_prev_force``) so the trajectory stays
-continuous across windows.
+Transformer encoder, and regresses 5 FSR ADC responses. It optionally conditions
+on the previous window's last FSR response (``use_prev_force``) so the trajectory
+stays continuous across windows.
 
 ``ForcePredictionModule`` is a thin wrapper that adapts the batch dict to the
 network and resamples the prediction to the input length.
 
-Module/attribute names are kept identical to the network that produced the
-released checkpoint, so its ``state_dict`` loads without remapping.
+Module/attribute names (including the legacy "force" names) are kept identical
+to the network that produced the released checkpoint, so its ``state_dict``
+loads without remapping.
 """
 
 from __future__ import annotations

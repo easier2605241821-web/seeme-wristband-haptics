@@ -1,4 +1,9 @@
-"""Data loading for EMG+IMU → fingertip-force prediction.
+"""Data loading for EMG+IMU → normalized FSR ADC response prediction.
+
+The target is NOT Newton force: it is the wristband FSR's baseline-corrected
+relative ADC reading (ADC_rel) mapped to a unitless ~[0,1] scale by dividing by
+``adc_response_scale`` (percentile(ADC_rel, 99) over the train split). The
+underlying HDF5 field is still named ``force`` for layout compatibility.
 
 Three layers:
   * ``Emg2ForceSessionData`` — reads one processed HDF5 session.
@@ -11,7 +16,8 @@ Expected HDF5 layout (1 kHz, upsampled), under group ``forceband/timeseries``:
   - ``timestamps`` (N,)      float64, seconds
   - ``emg``        (N, 8)    float32   (if stored with >8 columns, cols 1:9 are used)
   - ``imu``        (N, 10)   float32   (quaternion[4], gyro[3], acc[3])
-  - ``force``      (N, 5)    float32   (thumb, index, middle, ring, pinky)
+  - ``force``      (N, 5)    float32   ADC_rel (baseline-corrected relative FSR
+                                        response; thumb, index, middle, ring, pinky)
 A legacy compound-dataset layout (fields ``time/emg/imu/force``) is also read.
 """
 
@@ -102,17 +108,31 @@ class Emg2ForceDataset(torch.utils.data.Dataset):
     """Slice a session into fixed-length windows.
 
     Each item is a dict with ``input`` [18, T], ``target`` [5, T] and
-    ``prev_force`` [5] (the force sample immediately before the window; zeros at
-    the start of a session). Windows shorter than ``window_length`` are
+    ``prev_force`` [5] (the ADC_rel sample immediately before the window; zeros
+    at the start of a session). Windows shorter than ``window_length`` are
     zero-padded at the end.
     """
 
     def __init__(self, hdf5_path: Path, window_length: int = 10000, stride: int | None = None,
-                 allowed_intervals: list[tuple[int, int]] | None = None):
+                 allowed_intervals: list[tuple[int, int]] | None = None,
+                 adc_response_scale: float = 1.0, adc_response_offset: float = 0.0):
         self.hdf5_path = hdf5_path
         self.window_length = window_length
         self.stride = stride if stride is not None else window_length
         self.allowed_intervals = allowed_intervals
+        # Label transform: label = (ADC_rel - adc_response_offset) / adc_response_scale.
+        # The HDF5 ``force`` field is already baseline-corrected upstream
+        # (ADC_rel = ADC - resting baseline, a relative FSR ADC reading), so here
+        # we only apply normalization + (future) calibration:
+        #   - normalization (default): adc_response_scale = percentile(ADC_rel, 99)
+        #     (computed over train sessions only) → label ≈ [0, 1], a unitless
+        #     normalized FSR ADC response.
+        #   - FSR→Newton calibration (later, NOT stage 1): adc_response_scale =
+        #     ADC_per_Newton (adc_response_offset = ADC at zero force).
+        # Applied identically to target and prev_force so the autoregressive
+        # conditioning stays consistent.
+        self.adc_response_scale = adc_response_scale
+        self.adc_response_offset = adc_response_offset
 
         self.session = Emg2ForceSessionData(hdf5_path)
         self.session_length = len(self.session)
@@ -151,6 +171,11 @@ class Emg2ForceDataset(torch.utils.data.Dataset):
         else:
             prev_force = np.zeros(n_force, dtype=np.float32)
 
+        # Label transform (ADC_rel → normalized FSR ADC response). Kept
+        # consistent for both target and prev_force.
+        force = (force - self.adc_response_offset) / self.adc_response_scale
+        prev_force = (prev_force - self.adc_response_offset) / self.adc_response_scale
+
         pad = self.window_length - emg.shape[0]
         if pad > 0:
             emg = np.pad(emg, ((0, pad), (0, 0)))
@@ -183,7 +208,8 @@ class Emg2ForceDataModule(pl.LightningDataModule):
                  train_sessions: Sequence[Path], val_sessions: Sequence[Path],
                  test_sessions: Sequence[Path], val_test_window_length: int | None = None,
                  train_minute_bins: int | None = None, bin_seconds: float = 60.0,
-                 sample_rate: int = 1000, bin_seed: int = 42):
+                 sample_rate: int = 1000, bin_seed: int = 42,
+                 adc_response_scale: float = 1.0, adc_response_offset: float = 0.0):
         super().__init__()
         self.window_length = window_length
         self.val_test_window_length = val_test_window_length or window_length
@@ -196,6 +222,8 @@ class Emg2ForceDataModule(pl.LightningDataModule):
         self.bin_seconds = bin_seconds
         self.sample_rate = sample_rate
         self.bin_seed = bin_seed
+        self.adc_response_scale = adc_response_scale
+        self.adc_response_offset = adc_response_offset
         self.train_dataset = self.val_dataset = self.test_dataset = None
 
     def _pick_train_intervals(self, session_path: Path) -> list[tuple[int, int]] | None:
@@ -219,6 +247,7 @@ class Emg2ForceDataModule(pl.LightningDataModule):
             Emg2ForceDataset(
                 hdf5_path=p, window_length=window_length, stride=stride,
                 allowed_intervals=self._pick_train_intervals(p) if minute_bins else None,
+                adc_response_scale=self.adc_response_scale, adc_response_offset=self.adc_response_offset,
             )
             for p in sessions
         ]

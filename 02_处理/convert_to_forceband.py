@@ -1,28 +1,51 @@
 #!/usr/bin/env python3
-"""
-数据处理脚本：唯理原始数据 → ForceBand 标准 HDF5
+"""数据处理脚本：唯理原生数据 → ForceBand 标准 1000Hz HDF5
 
-将 collect_sync.py 产出的两份文件合并为标准格式：
-  - session_01_raw.hdf5（唯理原始数据：EMG μV + IMU raw acc/gyro）
-  - session_01_force.csv（Arduino FSR 力传感器 ADC 原始值）
+【数据流】采集层 collect_sync.py 只做「零处理落盘」，本脚本负责全部
+预处理，产出官方 ForceBand released checkpoint 所需的 1000Hz 模型输入。
 
-处理步骤：
-  1. 读取 raw HDF5 + force CSV
-  2. FSR ADC 原始值 → 牛顿（使用 fsr_calibration.txt 中的标定参数）
-  3. IMU acc+gyro → 四元数（Madgwick AHRS）
-  4. 三个数据流时间戳对齐（线性插值到共同时间轴）
-  5. 重采样到 1000 Hz
-  6. 写出 ForceBand 标准 HDF5
+  输入（collect_sync.py 产出，默认 01_采集/data/calibration/）：
+    {name}_raw.hdf5
+        weili/emg/ts       (N_emg,) float64  host 接收时间戳（相对 t0，秒）——EMG 时间轴
+        weili/emg/data     (N_emg,8) float32 原始 μV（未减直流）
+        weili/imu/ts       (N_imu,) float64  host 接收时间戳——IMU 时间轴
+        weili/imu/data     (N_imu,6) float32 [ax,ay,az,gx,gy,gz]
+    {name}_force.csv
+        device_ms, host_s, a0..a7
+        ← device_ms 固件 t_ms（仅 drift 分析用）；host_s 用于对齐
 
-输出（保存在 ./data/demos_weili/ 下）：
-  weili_demo_01.hdf5  → forceband/timeseries/{timestamps, emg, imu, force}
+  处理步骤（250→1000Hz aligned preprocessing，采样率不假设固定值）：
+    1. EMG 减直流：每通道减自身均值，对齐 ForceBand 硬件前端的天生隔直
+    2. IMU [ax,ay,az,gx,gy,gz] → Madgwick 四元数（dt = IMU host 时间戳的中位间隔，实测）
+    3. FSR：丢 A5-A7，通道重排 [A4,A3,A2,A1,A0] → thumb..pinky
+       （第一波不做牛顿标定）
+    4. FSR baseline correction：ADC_rel = ADC - ADC_baseline
+       baseline 默认取每通道前 baseline_sec 秒（静息段）的均值，
+       使静息时读数归零，得到「Relative FSR Response」。
+       注意：本脚本只做 baseline（→ ADC_rel），不做归一化；归一化
+       （÷ 全局 max → ~0~1）在训练侧 emg2force/data.py 的 dataset 层完成。
+    5. 三流用各自 host 时间戳（同一 perf_counter 时钟）线性插值，
+       对齐到统一 1000Hz 均匀网格 → 这就是「共同时间基准」。
+       EMG / IMU / FSR 各自独立重采样，采样率由时间戳实测，不写死固定 Hz。
+    6. 写出 ForceBand 标准 HDF5
+
+  输出（默认 02_处理/data/demos_weili/）：
+    {name}.hdf5 → forceband/timeseries/{timestamps, emg(8), imu(10), force(5)}
+
+关键决策：
+  - 原始数据由采集层完整保留，本脚本只读不改 → 供后续 Native 模型适配与重训使用
+  - 1000Hz 是「额外生成的模型输入版本」，与原始数据并存
+  - 腕带 EMG/IMU 用「host 接收时间戳」（同一 perf_counter 时钟，非重建时间轴），
+    FSR 用 host_s；两者同一 host 时钟基准，可直接对齐。
+    FSR 的 device_ms 仅用于 drift 诊断，不参与对齐。
 
 用法：
-  # 先校准：运行一次，生成 fsr_calibration.txt 模板
-  python convert_to_forceband.py --init-calibration
-  # 编辑 fsr_calibration.txt 填入你的标定参数
-  # 然后批量转换
-  python convert_to_forceband.py --all
+  python convert_to_forceband.py --all                 # 转换 data/calibration 下所有配对文件
+  python convert_to_forceband.py --one session_01      # 只转换单个 session
+  python convert_to_forceband.py --all --baseline-sec 3.0   # 自定义静息基线时长
+  python convert_to_forceband.py --all --no-baseline   # 保留 ADC 原值（不做 baseline）
+  python convert_to_forceband.py --all --no-force      # 无 FSR 模式（仅 EMG+IMU 双流重采样验证）
+  python convert_to_forceband.py --raw-dir <目录> --out-dir <目录>
 
 依赖：
   pip install numpy scipy h5py
@@ -38,6 +61,20 @@ from pathlib import Path
 import h5py
 import numpy as np
 from scipy.interpolate import interp1d
+
+# ═══════════════════════════════════════════════════════════════════
+# 常量
+# ═══════════════════════════════════════════════════════════════════
+
+TARGET_HZ = 1000          # ForceBand 官方 checkpoint 采样率（1kHz, upsampled）
+FSR_CH_ORDER = [4, 3, 2, 1, 0]  # A0=小指..A4=拇指 → ForceBand (thumb,index,middle,ring,pinky)
+DEFAULT_BASELINE_SEC = 2.0  # 默认取前 2 秒作为静息段求 FSR baseline
+
+SCRIPT_DIR = Path(__file__).resolve().parent          # 02_处理/
+WORKFLOW_ROOT = SCRIPT_DIR.parent                      # 工作流根目录
+DEFAULT_RAW_DIR = WORKFLOW_ROOT / "01_采集" / "data" / "calibration"
+DEFAULT_OUT_DIR = SCRIPT_DIR / "data" / "demos_weili"
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Madgwick AHRS（加速度 + 陀螺仪 → 四元数）
@@ -62,7 +99,7 @@ def madgwick_ahrs(acc: np.ndarray, gyro: np.ndarray, dt: float, beta: float = 0.
     ----------
     acc  : (N, 3)  加速度 [ax, ay, az] in m/s²
     gyro : (N, 3)  角速度 [gx, gy, gz] in rad/s
-    dt   : float   采样间隔（秒）
+    dt   : float   采样间隔（秒），实测中位间隔
     beta : float   增益（越大越信加速度，默认 0.1）
 
     Returns
@@ -107,86 +144,58 @@ def madgwick_ahrs(acc: np.ndarray, gyro: np.ndarray, dt: float, beta: float = 0.
 
 
 # ═══════════════════════════════════════════════════════════════════
-# FSR 标定
+# 时间戳稳健化 + 数据对齐
 # ═══════════════════════════════════════════════════════════════════
 
-CALIB_FILE = "fsr_calibration.txt"
+def _monotonic(ts: np.ndarray) -> np.ndarray:
+    """把时间戳序列修正为严格单调递增（消除串口成块到达造成的相邻相等/回退）。
 
-DEFAULT_CALIB = """# FSR 力传感器标定参数
-# 格式：通道名, a, b  （牛顿 = a * ADC_raw + b）
-# ADC 原始值范围 0-1023（Arduino 10-bit）
-# 请在标定后修改以下数值！
-thumb,0.005,0.0
-index,0.005,0.0
-middle,0.005,0.0
-ring,0.005,0.0
-pinky,0.005,0.0
-"""
-
-
-def load_calibration(calib_path: Path) -> dict[str, tuple[float, float]]:
-    """读取 FSR 标定文件"""
-    calib = {}
-    with open(calib_path) as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = line.split(",")
-            if len(parts) == 3:
-                calib[parts[0].strip()] = (float(parts[1]), float(parts[2]))
-    return calib
-
-
-def apply_calibration(adc_raw: np.ndarray, calib: dict) -> np.ndarray:
+    对相邻相等或回退处累加纳秒级增量，不改变有效时间语义，仅供 interp1d 使用。
     """
-    将 5 通道 ADC 原始值转换为牛顿
-
-    adc_raw: (N, 5)  列顺序: thumb, index, middle, ring, pinky
-    calib:   {name: (a, b)}  Force(N) = a * ADC + b
-    返回:    (N, 5)  力值（牛顿），负值钳为 0
-    """
-    keys = ["thumb", "index", "middle", "ring", "pinky"]
-    force = np.zeros_like(adc_raw, dtype=np.float32)
-    for i, key in enumerate(keys):
-        if key in calib:
-            a, b = calib[key]
-            force[:, i] = np.maximum(0.0, a * adc_raw[:, i] + b)
-    return force
+    ts = np.asarray(ts, dtype=np.float64)
+    ts = np.maximum.accumulate(ts)  # 单调不减
+    eps = 1e-9  # 1 纳秒
+    inc = np.cumsum(np.concatenate([[0.0], (np.diff(ts) <= 0).astype(np.float64)])) * eps
+    return ts + inc
 
 
-# ═══════════════════════════════════════════════════════════════════
-# 数据对齐与重采样
-# ═══════════════════════════════════════════════════════════════════
-
-def align_and_resample(
+def align_to_grid(
     ts_emg: np.ndarray,
     emg: np.ndarray,
-    imu_10d: np.ndarray,
+    ts_imu: np.ndarray,
+    imu: np.ndarray,
     ts_force: np.ndarray,
     force: np.ndarray,
-    target_hz: int = 1000,
+    target_hz: int = TARGET_HZ,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
-    对齐三个不同频率的数据流，统一重采样到 target_hz。
+    把 EMG / IMU / Force 三个各自带独立 host 时间戳的数据流，
+    各自线性插值重采样到统一 target_hz 均匀网格（取三者时间交集）。
 
-    策略：取时间戳交集，线性插值到均匀网格。
+    返回: (timestamps, emg, imu, force)，timestamps 从 0 开始。
     """
-    t_start = max(ts_emg[0], ts_force[0])
-    t_end = min(ts_emg[-1], ts_force[-1])
+    # 稳健化：确保各流时间戳严格递增
+    ts_emg = _monotonic(ts_emg)
+    ts_imu = _monotonic(ts_imu)
+    ts_force = _monotonic(ts_force)
 
+    t_start = max(ts_emg[0], ts_imu[0], ts_force[0])
+    t_end = min(ts_emg[-1], ts_imu[-1], ts_force[-1])
     duration = t_end - t_start
+
     if duration <= 0:
-        raise ValueError(f"时间戳无交集！EMG=[{ts_emg[0]:.2f}, {ts_emg[-1]:.2f}], "
-                         f"Force=[{ts_force[0]:.2f}, {ts_force[-1]:.2f}]")
+        raise ValueError(
+            f"三流时间戳无交集！EMG=[{ts_emg[0]:.2f}, {ts_emg[-1]:.2f}], "
+            f"IMU=[{ts_imu[0]:.2f}, {ts_imu[-1]:.2f}], "
+            f"Force=[{ts_force[0]:.2f}, {ts_force[-1]:.2f}]"
+        )
 
-    n_samples = int(duration * target_hz)
-    t_new = np.linspace(t_start, t_end, n_samples)
+    n = max(1, int(round(duration * target_hz)))
+    t_new = t_start + np.arange(n) / target_hz  # 严格 target_hz 间距
 
-    # 线性插值
     emg_new = interp1d(ts_emg, emg, axis=0, kind="linear",
                        bounds_error=False, fill_value="extrapolate")(t_new)
-    imu_new = interp1d(ts_emg, imu_10d, axis=0, kind="linear",
+    imu_new = interp1d(ts_imu, imu, axis=0, kind="linear",
                        bounds_error=False, fill_value="extrapolate")(t_new)
     force_new = interp1d(ts_force, force, axis=0, kind="linear",
                          bounds_error=False, fill_value="extrapolate")(t_new)
@@ -201,62 +210,101 @@ def align_and_resample(
 # 单段转换
 # ═══════════════════════════════════════════════════════════════════
 
-def convert_one(raw_hdf5: Path, force_csv: Path, output_path: Path, calib: dict):
-    print(f"  读取: {raw_hdf5.name} + {force_csv.name}")
+def convert_one(
+    raw_hdf5: Path,
+    force_csv: Path | None,
+    output_path: Path,
+    baseline_sec: float = DEFAULT_BASELINE_SEC,
+    do_baseline: bool = True,
+) -> None:
+    has_force = force_csv is not None
+    print(f"  读取: {raw_hdf5.name}" + (f" + {force_csv.name}" if has_force else "（无 FSR）"))
 
-    # 1. 读取唯理原始数据
+    # ── 1. 读取唯理原生数据（EMG / IMU 各自独立 host 时间戳）──
+    #     新 schema：weili/emg/{ts,data} + weili/imu/{ts,data}
+    #     兼容旧 schema：weili/timeseries/{emg_host_rx_s, emg, imu_host_rx_s, imu_raw}
     with h5py.File(raw_hdf5, "r") as h5:
-        ts_emg = h5["weili/timeseries/timestamps"][:]      # (N,)
-        emg = h5["weili/timeseries/emg"][:]                # (N, 8)  μV
-        imu_raw = h5["weili/timeseries/imu_raw"][:]        # (N, 6)  acc_x,acc_y,acc_z, gx,gy,gz
+        if "weili/emg" in h5:
+            ts_emg = h5["weili/emg/ts"][:]
+            emg = h5["weili/emg/data"][:]
+            ts_imu = h5["weili/imu/ts"][:]
+            imu_raw = h5["weili/imu/data"][:]
+        else:
+            ts_emg = h5["weili/timeseries/emg_host_rx_s"][:]
+            emg = h5["weili/timeseries/emg"][:]
+            ts_imu = h5["weili/timeseries/imu_host_rx_s"][:]
+            imu_raw = h5["weili/timeseries/imu_raw"][:]
 
-    # 1.5 减直流（逐段独立）：唯理固件未隔直，输出带 DC 偏置，
-    #     会在 STFT 的 DC bin 堆出尖峰，导致静止时伪力响应。
-    #     每通道减自己的均值，零中心化，对齐 ForceBand 硬件前端的天生隔直。
+    # ── 1.5 EMG 减直流（逐段独立，每通道减自身均值）──
+    #      唯理固件未隔直，输出带 DC 偏置，会在 STFT DC bin 堆尖峰，
+    #      导致静止时伪力响应。减直流对齐 ForceBand 硬件前端的天生隔直。
     emg_dc = emg.mean(axis=0)
-    print(f"  DC 偏置(每通道 μV): {np.round(emg_dc, 1)}")
+    print(f"  EMG DC 偏置(每通道 μV): {np.round(emg_dc, 1)}")
     emg = emg - emg_dc
 
-    # 2. 读取力传感器 CSV
-    force_data = []
-    with open(force_csv) as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            force_data.append([
-                float(row["timestamp"]),
-                float(row["thumb_raw"]),
-                float(row["index_raw"]),
-                float(row["middle_raw"]),
-                float(row["ring_raw"]),
-                float(row["pinky_raw"]),
-            ])
+    # ── 2. 读取 FSR CSV（device_ms + host_s + 8 通道 ADC 原始值）──
+    if has_force:
+        force_rows: list[tuple[float, np.ndarray]] = []
+        device_ms: list[int] = []
+        with open(force_csv) as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                host_s = float(row["host_s"])          # 对齐用 host 时间戳
+                device_ms.append(int(row["device_ms"]))  # 仅诊断用
+                adc8 = np.array([float(row[f"a{i}"]) for i in range(8)], dtype=np.float32)
+                force_rows.append((host_s, adc8))
 
-    if not force_data:
-        print(f"  ⚠️  {force_csv.name} 为空，跳过")
-        return
+        if not force_rows:
+            print(f"  ⚠️  {force_csv.name} 为空，跳过")
+            return
 
-    force_data = np.array(force_data)
-    ts_force = force_data[:, 0]
-    adc_raw = force_data[:, 1:]
+        ts_force = np.array([r[0] for r in force_rows], dtype=np.float64)
+        adc8 = np.stack([r[1] for r in force_rows])
+        device_ms = np.array(device_ms, dtype=np.int64)
 
-    # ADC → 牛顿
-    force_n = apply_calibration(adc_raw, calib)
+        # 丢弃 A5-A7，通道重排 [A4,A3,A2,A1,A0] → (thumb,index,middle,ring,pinky)
+        # 第一波不做牛顿标定（标定推迟到第二波）
+        force = adc8[:, FSR_CH_ORDER].astype(np.float32)
 
-    # 3. IMU → 四元数（Madgwick）
-    acc = imu_raw[:, :3]    # (N, 3)
-    gyro = imu_raw[:, 3:]   # (N, 3)
-    dt = float(np.median(np.diff(ts_emg))) if len(ts_emg) > 1 else 0.004
+        # ── 2.5 FSR baseline correction（文档第八节：ADC_rel = ADC - ADC_baseline）──
+        if do_baseline:
+            # baseline = 每通道前 baseline_sec 秒（静息段）的均值
+            mask = ts_force <= (ts_force[0] + baseline_sec)
+            if mask.sum() < 2:
+                # 静息段样本太少时退化为全段低分位（5%）
+                baseline = np.percentile(force, 5, axis=0)
+                print(f"  ⚠️  前 {baseline_sec}s 静息段样本不足(<2)，改用全段 5% 分位作 baseline")
+            else:
+                baseline = force[mask].mean(axis=0)
+            print(f"  FSR baseline(thumb..pinky ADC): {np.round(baseline, 0)}")
+            force = force - baseline
+        else:
+            baseline = None
+            print(f"  FSR 未做 baseline（保留 ADC 原值）")
+    else:
+        # 无 FSR 模式（--no-force 采集）：force 通道置零，时间轴借用 EMG，
+        # 仅用于 EMG + IMU 双流重采样到 1000Hz 的验证（任务四：保持时间同步）。
+        print("  ℹ️  无 FSR（--no-force），force 通道置零，仅 EMG+IMU 双流重采样验证")
+        ts_force = ts_emg.copy()
+        force = np.zeros((len(ts_emg), 5), dtype=np.float32)
+        baseline = None
+
+    # ── 3. IMU → 四元数（Madgwick，dt = IMU host 时间戳中位间隔，实测）──
+    acc = imu_raw[:, :3]     # (N,3) [ax,ay,az] m/s²
+    gyro = imu_raw[:, 3:]    # (N,3) [gx,gy,gz] rad/s
+    # dt 用 IMU 时间戳中位间隔实测（不写死固定 Hz）；样本不足时的极端兜底用 1ms
+    dt = float(np.median(np.diff(_monotonic(ts_imu)))) if len(ts_imu) > 1 else 1.0 / TARGET_HZ
     quats = madgwick_ahrs(acc, gyro, dt)
 
-    # 拼成标准 IMU 10 维：[qw, qx, qy, qz, gx, gy, gz, ax, ay, az]
+    # 拼成标准 IMU 10 维：[qw,qx,qy,qz, gx,gy,gz, ax,ay,az]
     imu_full = np.concatenate([quats, gyro.astype(np.float32), acc.astype(np.float32)], axis=1)
 
-    # 4. 对齐 + 重采样
-    ts, emg_a, imu_a, force_a = align_and_resample(
-        ts_emg, emg, imu_full, ts_force, force_n, target_hz=1000
+    # ── 4. 三流各自重采样 + 上采样到 1000Hz（统一用 host 时间戳 = 共同时间基准）──
+    ts, emg_a, imu_a, force_a = align_to_grid(
+        ts_emg, emg, ts_imu, imu_full, ts_force, force, target_hz=TARGET_HZ
     )
 
-    # 5. 写出标准 ForceBand HDF5
+    # ── 5. 写出标准 ForceBand HDF5 ──
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(output_path, "w") as h5:
         g = h5.create_group("forceband/timeseries")
@@ -264,46 +312,80 @@ def convert_one(raw_hdf5: Path, force_csv: Path, output_path: Path, calib: dict)
         g.create_dataset("emg", data=emg_a)
         g.create_dataset("imu", data=imu_a)
         g.create_dataset("force", data=force_a)
-        h5.attrs["source"] = "唯理EMG腕带 + Arduino FSR"
-        h5.attrs["sample_rate_hz"] = 1000
+        if has_force:
+            h5.attrs["source"] = "唯理EMG腕带 + Arduino FSR 8ch（原生→1000Hz模型输入，采样率实测）"
+            h5.attrs["force_unit"] = ("Relative FSR Response（ADC - baseline，未标定牛顿）"
+                                      if do_baseline else "ADC raw（未 baseline，未标定牛顿）")
+            h5.attrs["baseline_sec"] = baseline_sec if do_baseline else 0.0
+            h5.attrs["align_clock"] = ("腕带 host 接收时间戳 + FSR host_s（同一 perf_counter 时钟基准），"
+                                      "各自独立重采样到 1000Hz")
+        else:
+            h5.attrs["source"] = "唯理EMG腕带（无 FSR，仅 EMG+IMU 重采样验证）"
+            h5.attrs["force_unit"] = "全零（无 FSR）"
+            h5.attrs["baseline_sec"] = 0.0
+            h5.attrs["align_clock"] = ("腕带 host 接收时间戳（EMG/IMU 同一 perf_counter 时钟），"
+                                      "EMG+IMU 双流各自独立重采样到 1000Hz")
+        h5.attrs["sample_rate_hz"] = TARGET_HZ
 
-    print(f"  → {output_path.name}: {len(ts)} frames @1000Hz ({ts[-1]:.1f}s)  "
-          f"EMG范围=[{emg_a.min():.0f}, {emg_a.max():.0f}] μV  "
-          f"Force范围=[{force_a.min():.2f}, {force_a.max():.2f}] N")
+    if has_force:
+        print(f"  → {output_path.name}: {len(ts)} frames @{TARGET_HZ}Hz ({ts[-1]:.1f}s)  "
+              f"EMG范围=[{emg_a.min():.0f}, {emg_a.max():.0f}] μV  "
+              f"Force范围=[{force_a.min():.0f}, {force_a.max():.0f}] ADC")
+    else:
+        print(f"  → {output_path.name}: {len(ts)} frames @{TARGET_HZ}Hz ({ts[-1]:.1f}s)  "
+              f"EMG范围=[{emg_a.min():.0f}, {emg_a.max():.0f}] μV  force 全零（无 FSR）")
 
 
 # ═══════════════════════════════════════════════════════════════════
 # 批量转换
 # ═══════════════════════════════════════════════════════════════════
 
-def convert_all(raw_dir: Path, out_dir: Path, calib: dict):
-    """批量转换 raw_dir 中所有配对文件"""
+def find_pairs(raw_dir: Path, no_force: bool = False) -> list[tuple[Path, Path | None]]:
+    """扫描 raw_dir 中所有 {name}_raw.hdf5，配对同名 {name}_force.csv。
+    no_force=True 时不要求 force.csv（force_csv 置 None）。"""
+    raw_dir = Path(raw_dir)
+    pairs: list[tuple[Path, Path | None]] = []
+    for raw_hdf5 in sorted(raw_dir.glob("*_raw.hdf5")):
+        base = raw_hdf5.name[:-len("_raw.hdf5")]
+        force_csv = raw_hdf5.with_name(f"{base}_force.csv")
+        if no_force:
+            pairs.append((raw_hdf5, None))
+        else:
+            pairs.append((raw_hdf5, force_csv))
+    return pairs
+
+
+def convert_all(raw_dir: Path, out_dir: Path, baseline_sec: float, do_baseline: bool,
+                no_force: bool = False) -> None:
     raw_dir = Path(raw_dir)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"标定参数: {calib}")
     print(f"原始数据目录: {raw_dir}")
-    print(f"输出目录: {out_dir}\n")
+    print(f"输出目录:     {out_dir}\n")
+
+    pairs = find_pairs(raw_dir, no_force)
+    if not pairs:
+        print("❌ 未找到任何 *_raw.hdf5 文件")
+        print(f"   请确认采集输出在: {raw_dir}")
+        return
 
     converted = 0
-    for i in range(1, 100):
-        raw_hdf5 = raw_dir / f"session_{i:02d}_raw.hdf5"
-        force_csv = raw_dir / f"session_{i:02d}_force.csv"
-        if raw_hdf5.exists() and force_csv.exists():
-            out_path = out_dir / f"weili_demo_{i:02d}.hdf5"
-            try:
-                convert_one(raw_hdf5, force_csv, out_path, calib)
-                converted += 1
-            except Exception as e:
-                print(f"  ❌ 转换失败: {e}")
-        elif raw_hdf5.exists() != force_csv.exists():
-            print(f"  ⚠️  session_{i:02d} 文件不配对（只有其中一个），跳过")
+    for raw_hdf5, force_csv in pairs:
+        base = raw_hdf5.name[:-len("_raw.hdf5")]
+        if force_csv is not None and not force_csv.exists():
+            print(f"  ⚠️  {raw_hdf5.name} 缺少配对 {force_csv.name}，跳过")
+            continue
+        out_path = out_dir / f"{base}.hdf5"
+        try:
+            convert_one(raw_hdf5, force_csv, out_path, baseline_sec, do_baseline)
+            converted += 1
+        except Exception as e:
+            print(f"  ❌ 转换失败 {base}: {e}")
 
-    print(f"\n✅ 共转换 {converted} 段数据")
+    print(f"\n✅ 共转换 {converted} 段数据 → {out_dir}")
     if converted == 0:
-        print("   请确认 raw_dir 下有 session_01_raw.hdf5 + session_01_force.csv")
-        print("   文件名必须严格遵循 session_XX_raw.hdf5 / session_XX_force.csv 格式")
+        print("   请确认 raw_dir 下有 {name}_raw.hdf5 文件（无 FSR 时加 --no-force）")
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -312,59 +394,59 @@ def convert_all(raw_dir: Path, out_dir: Path, calib: dict):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="唯理原始数据 → ForceBand 标准 HDF5（含 Madgwick AHRS + FSR 标定 + 重采样）",
+        description="唯理原生 → ForceBand 标准 1000Hz HDF5（减直流 + Madgwick + baseline + 三流各自重采样 + 上采样）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-使用流程：
-  1. python convert_to_forceband.py --init-calibration    # 生成标定模板
-  2. 编辑 fsr_calibration.txt，填入你标定的 a, b 参数
-  3. python convert_to_forceband.py --all                  # 批量转换
+示例:
+  python convert_to_forceband.py --all                 # 转换 data/calibration 下所有配对文件
+  python convert_to_forceband.py --one session_01      # 只转换单个 session
+  python convert_to_forceband.py --all --baseline-sec 3.0
+  python convert_to_forceband.py --all --no-baseline   # 保留 ADC 原值
+  python convert_to_forceband.py --all --no-force      # 无 FSR 模式（仅 EMG+IMU 双流重采样验证）
+  python convert_to_forceband.py --raw-dir <目录> --out-dir <目录>
 
-标定方法：
-  每个 FSR 用不同砝码压，记录 ADC 原始值，拟合 Force(N) = a * ADC + b
-  例如：100g 砝码（≈0.98N）压在拇指 FSR 上，Arduino 显示 ADC=196
-       → thumb 的 a = 0.98 / 196 ≈ 0.005
-       → 填入: thumb,0.005,0.0
+注意：第一波不标定牛顿，force 字段 = ADC - 静息基线（Relative FSR Response）。
+      --no-force 模式下 force 通道全零，仅用于验证 EMG(250Hz)+IMU(实测)→1000Hz 的重采样与时间同步。
         """,
     )
-    parser.add_argument("--init-calibration", action="store_true",
-                        help="生成 fsr_calibration.txt 标定模板文件")
     parser.add_argument("--all", action="store_true", help="批量转换所有配对文件")
+    parser.add_argument("--one", type=str, default=None,
+                        help="只转换单个 session（如 session_01，省略 _raw/_force 后缀）")
     parser.add_argument("--raw-dir", type=str, default=None,
-                        help="原始数据目录（默认 ./data/calibration/）")
+                        help=f"原始数据目录（默认 {DEFAULT_RAW_DIR}）")
     parser.add_argument("--out-dir", type=str, default=None,
-                        help="输出目录（默认 ./data/demos_weili/）")
-    parser.add_argument("--calib", type=str, default=CALIB_FILE,
-                        help="FSR 标定文件路径（默认 fsr_calibration.txt）")
+                        help=f"输出目录（默认 {DEFAULT_OUT_DIR}）")
+    parser.add_argument("--baseline-sec", type=float, default=DEFAULT_BASELINE_SEC,
+                        help=f"FSR baseline 静息段时长（秒），默认 {DEFAULT_BASELINE_SEC}")
+    parser.add_argument("--no-baseline", action="store_true",
+                        help="不做 baseline correction，保留 ADC 原值")
+    parser.add_argument("--no-force", action="store_true",
+                        help="无 FSR 模式（不要求 _force.csv，force 通道全零）")
     args = parser.parse_args()
 
-    # 脚本所在目录
-    script_dir = Path(__file__).resolve().parent
+    raw_dir = Path(args.raw_dir) if args.raw_dir else DEFAULT_RAW_DIR
+    out_dir = Path(args.out_dir) if args.out_dir else DEFAULT_OUT_DIR
+    do_baseline = not args.no_baseline
+    no_force = args.no_force
 
-    if args.init_calibration:
-        calib_path = script_dir / CALIB_FILE
-        if calib_path.exists():
-            print(f"⚠️  {calib_path} 已存在，不覆盖。")
-            print(f"   如需重新生成，请先删除该文件。")
+    if args.one:
+        raw_hdf5 = raw_dir / f"{args.one}_raw.hdf5"
+        if not raw_hdf5.exists():
+            print(f"❌ 找不到 {raw_hdf5}")
+            sys.exit(1)
+        if no_force:
+            force_csv = None
         else:
-            calib_path.write_text(DEFAULT_CALIB, encoding="utf-8")
-            print(f"✅ 已生成标定模板: {calib_path}")
-            print(f"   请编辑该文件，填入你的 FSR 标定参数。")
-            print(f"   格式：通道名, a, b  （牛顿 = a × ADC_raw + b）")
+            force_csv = raw_dir / f"{args.one}_force.csv"
+            if not force_csv.exists():
+                print(f"❌ 找不到 {force_csv}（无 FSR 时加 --no-force）")
+                sys.exit(1)
+        convert_one(raw_hdf5, force_csv, out_dir / f"{args.one}.hdf5",
+                    args.baseline_sec, do_baseline)
         return
 
     if args.all:
-        raw_dir = Path(args.raw_dir) if args.raw_dir else script_dir / "data" / "calibration"
-        out_dir = Path(args.out_dir) if args.out_dir else script_dir / "data" / "demos_weili"
-        calib_path = script_dir / args.calib
-
-        if not calib_path.exists():
-            print(f"❌ 标定文件不存在: {calib_path}")
-            print(f"   请先运行: python convert_to_forceband.py --init-calibration")
-            sys.exit(1)
-
-        calib = load_calibration(calib_path)
-        convert_all(raw_dir, out_dir, calib)
+        convert_all(raw_dir, out_dir, args.baseline_sec, do_baseline, no_force)
         return
 
     # 无参数时显示帮助

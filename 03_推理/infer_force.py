@@ -20,6 +20,11 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+
+# 中文字体（Windows），否则五指名「拇指/食指…」会显示为方块
+plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "Arial Unicode MS", "sans-serif"]
+plt.rcParams["axes.unicode_minus"] = False
+
 import numpy as np
 import torch
 from math import gcd

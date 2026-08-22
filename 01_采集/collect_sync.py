@@ -1,21 +1,57 @@
 #!/usr/bin/env python3
-"""
-双串口同步采集：唯理 EMG 腕带 + Arduino FSR 力传感器
+"""双串口同步采集：唯理 EMG 腕带 + Arduino FSR 力传感器（固件 v2）
+
+【数据流原则】本脚本只做一件事——把硬件原生数据**原封不动**落盘，
+不做任何信号处理（不减直流、不做四元数、不重采样、不标定、不做 baseline）。
+所有处理（减直流 + Madgwick + baseline + 对齐 + 上采样 1000Hz）交给
+02_处理/convert_to_forceband.py。
+
+【时间轴原则（P0）】★ 不做时间轴重建、不假设任何固定采样率 ★
+  - host 时钟：统一用 time.perf_counter()（同一进程、同一台电脑的单调时钟），
+    作为两个设备的共同时间基准。
+  - 每个样本的「真实时间」= host 接收到该帧的 perf_counter 时刻（相对 t0）。
+    EMG 与 IMU 各自的实际采样率是硬件固有行为，**不由本脚本假设或写死**，
+    由 02_处理/sync_check.py 依据 host 时间戳自动实测（median 间隔倒数）。
+  - rx_idx = host 侧接收序号（第 N 个解析成功的帧，非 device packet ID）。
+  - sn = 硬件第 5 字节 device packet SN（0x00–0xFF 循环），用于精确丢包检测。
 
 同时读取两个串口：
-  - CP2102（唯理腕带）：921600 波特率，二进制协议，EMG 8ch + IMU 6 轴
-  - Arduino Nano（FSR 力传感器）：115200 波特率，文本 CSV，5 通道 ADC 原始值
+  - CP2102（唯理腕带）：921600 波特率，二进制协议，EMG 8ch + IMU 6 轴，
+      EMG 与 IMU 交织在同一字节流，靠 marker 区分（0xAA=EMG / 0xBB=IMU）。
+  - Arduino Nano（FSR 力传感器）：250000 波特率，文本 CSV "t_ms,v0..v7"（固件 v2）。
 
-输出（保存在 data/calibration/ 下）：
-  session_01_raw.hdf5  → 唯理原始数据（EMG 8ch μV, IMU raw acc+gyro, timestamps）
-  session_01_force.csv → Arduino 力传感器读数（timestamps, 5ch ADC raw）
+输出（保存在 data/calibration/ 下，供下游消费）：
+  {name}_raw.hdf5
+    weili/emg/
+      ts        (N,) float64   host perf_counter 接收时间（相对 t0，秒）——EMG 帧时间戳
+      host_ts   (N,) float64   host 墙上时钟 time.time()（Unix epoch 秒）——绝对时间戳
+      rx_idx    (N,) uint32    host 侧接收序号
+      sn        (N,) uint8     硬件 device packet SN
+      data      (N,8) float32  原始 μV（不减直流）
+      raw       (N,29) uint8   原始 29 字节帧（含 D2D2D2+marker+SN+载荷，可随时重新解析）
+    weili/imu/
+      ts        (M,) float64   host 接收时间（相对 t0，秒）——IMU 帧时间戳
+      host_ts   (M,) float64   host 墙上时钟（Unix epoch 秒）——绝对时间戳
+      rx_idx    (M,) uint32
+      sn        (M,) uint8
+      data      (M,6) float32  [ax,ay,az,gx,gy,gz] 原始（acc 前 3、gyro 后 3）
+      raw       (M,29) uint8   原始 29 字节帧（可随时重新解析）
+  {name}_force.csv
+    device_ms, host_s, a0..a7
+    ← device_ms 固件 t_ms；host_s perf_counter 相对 t0；a0..a7 ADC 原始值
+
+【时间戳三要素】设备协议帧里没有设备侧时钟（仅 header+marker+SN+载荷），
+  因此「EMG 时间戳」「IMU 时间戳」均为 host 逐帧接收时间（weili/emg/ts、weili/imu/ts），
+  「host 时间戳」= 同帧墙上时钟 host_ts（Unix epoch）。二者在同一刻采样，可互相换算。
+
+引脚→手指映射（右手掌从右往左）：A0=小指, A1=无名指, A2=中指, A3=食指, A4=拇指
+  此映射的通道重排（→ thumb..pinky）在 convert_to_forceband.py 里完成，本脚本不碰。
 
 用法：
   python collect_sync.py --name session_01 --duration 25
-  python collect_sync.py --name session_01 --duration 25 --emg-port COM5 --force-port COM6
-
-依赖（pip install 即可）：
-  pip install pyserial numpy h5py
+  python collect_sync.py --name session_01 --duration 25 --emg-port COM4 --force-port COM5
+  python collect_sync.py --name static_test --duration 60 --no-force   # 仅 EMG+IMU（静止/动作验证）
+  python collect_sync.py --list-ports
 """
 
 from __future__ import annotations
@@ -32,19 +68,144 @@ import serial
 import serial.tools.list_ports
 
 # ═══════════════════════════════════════════════════════════════════
-# 配置区
+# 硬件协议常量（波特率 / 帧格式 / 换算系数，与采样率无关）
 # ═══════════════════════════════════════════════════════════════════
 
 EMG_BAUD = 921600
-FORCE_BAUD = 115200
+FORCE_BAUD = 250000          # 固件 v2（16MHz 下 UBRR=3 零误差）
 FRAME_HEADER = b"\xD2\xD2\xD2"
 EMG_MARKER = b"\xAA"
 IMU_MARKER = b"\xBB"
-EMG_FRAME_LEN = 29
-IMU_FRAME_LEN = 29
-EMG_SCALE = 0.001      # 24-bit raw → μV
-GYRO_SCALE = 0.0012    # 16-bit raw → rad/s
-ACC_SCALE = 0.0005978  # 16-bit raw → m/s²
+EMG_FRAME_LEN = 29          # 4(header)+1(marker)+8ch×3bytes
+IMU_FRAME_LEN = 29          # 4(header)+1(marker)+6ch×2bytes+padding
+EMG_SCALE = 0.001           # 24-bit raw → μV
+GYRO_SCALE = 0.0012         # 16-bit raw → rad/s
+ACC_SCALE = 0.0005978       # 16-bit raw → m/s²
+
+# ═══════════════════════════════════════════════════════════════════
+# 节拍提示（sync_test 同步验证协议 v4，纯 UI，不碰数据/时间轴/采样率）
+#   「静止5s → 突然最大握拳1s → 保持最大力2s → 完全释放5s」循环（13s/次）；
+#   仅当 --beat 时在相位切换处蜂鸣+打印。
+# ═══════════════════════════════════════════════════════════════════
+
+BEAT_REST = 5.0     # 静止（手放松，别按）
+BEAT_GRIP = 1.0     # 突然最大握拳（快速用力按压 FSR）
+BEAT_HOLD = 2.0     # 保持最大力（维持按压）
+BEAT_RELAX = 5.0    # 完全释放（松开手）
+BEAT_CYCLE = BEAT_REST + BEAT_GRIP + BEAT_HOLD + BEAT_RELAX  # 13s/循环
+
+# ═══════════════════════════════════════════════════════════════════
+# pilot 节拍提示（pilot采集protocol.md：P0静息30s → P1单指10trials → P2握力5trials）
+#   纯 UI，不碰数据/时间轴/采样率；仅当 --pilot 时启用。
+#   P1 单指：5 指轮换两轮，每 trial 5s（按2s→保持1s→放2s）
+#   P2 握力：5 trials，每 trial 6s（握3s→松3s）
+#   总时长 = 30 + 10*5 + 5*6 = 110s
+# ═══════════════════════════════════════════════════════════════════
+PILOT_REST = 30.0                    # P0 静息 baseline
+PILOT_FINGERS = ["拇指", "食指", "中指", "无名指", "小指"]   # 轮换两轮 = 10 trials
+PILOT_SINGLE_TRIAL = 5.0             # 单指每 trial 5s
+PILOT_SINGLE_N = 10                  # 单指 trial 总数
+PILOT_GRIP_N = 5                     # 握力 trial 数
+PILOT_GRIP_CYCLE = 6.0               # 握力每 trial 6s（握3s→松3s）
+PILOT_TOTAL = PILOT_REST + PILOT_SINGLE_N * PILOT_SINGLE_TRIAL + PILOT_GRIP_N * PILOT_GRIP_CYCLE
+
+# ═══════════════════════════════════════════════════════════════════
+# B 阶段节拍提示（B阶段方案 §3.3，~180s；纯 UI，不碰数据/时间轴/采样率）
+#   目标：覆盖「唯理腕带 EMG/IMU 输入空间」+「FSR force label 分布」，让 adapter
+#   学习跨设备映射，**不训练人体精准力度控制**，因此不定义也无法稳定复现的
+#   固定百分比力度等级，只引导「轻压→中等→最大舒适→缓慢释放」连续自然变化。
+#   S0 静息15s → S1 五指独立自然力度(5指×3次×8s=120s, 每指连续渐变往返)
+#   → S2 全手握力(4次×6s=24s) → S3 静息尾15s → 余量(放松/补采)~6s；仅当 --bstage 时启用。
+#   【节奏说明】S1 每指只 2 个提示（加压5s→释放3s），换指时蜂鸣+大字喊「换【某指】」，
+#   给足反应时间，不切碎成多段短提示（避免「跟不上指令」）；力度连续渐变，不套固定档位。
+# ═══════════════════════════════════════════════════════════════════
+BSTAGE_REST = 15.0                # S0 静息 baseline
+BSTAGE_FINGERS = ["拇指", "食指", "中指", "无名指", "小指"]   # S1 五指顺序，轮换 3 轮
+BSTAGE_S1_ROUNDS = 3              # S1 每指重复 3 次（轮换 3 轮，提高输入空间覆盖）
+BSTAGE_S1_TRIAL = 8.0             # S1 每指每次 8s（一个完整自然力往返）
+BSTAGE_S1_RAMP = 5.0              # S1 加压阶段 5s（轻压→中等→最大舒适，连续渐变）
+BSTAGE_S1_N = BSTAGE_S1_ROUNDS * len(BSTAGE_FINGERS)   # S1 共 15 次（5指×3轮）
+BSTAGE_S2_N = 4                   # S2 全手握力 4 次
+BSTAGE_S2_CYCLE = 6.0             # S2 每握 6s
+BSTAGE_S2_GRIP = 2.0              # S2 握紧 2s
+BSTAGE_S2_HOLD = 2.0              # S2 保持 2s（放松 = 剩余 2s）
+BSTAGE_S3 = 15.0                  # S3 静息结尾
+BSTAGE_CORE = (BSTAGE_REST + BSTAGE_S1_N * BSTAGE_S1_TRIAL
+               + BSTAGE_S2_N * BSTAGE_S2_CYCLE + BSTAGE_S3)   # 15+120+24+15 = 174s 核心动作
+
+
+def _pilot_phase(elapsed: float):
+    """按 pilot 协议返回当前 (phase_key, label, freq)。phase_key 变化时才触发提示。"""
+    if elapsed < PILOT_REST:
+        return ("p0-rest", "🖐 P0 静息：手腕放松平放，手指自然悬空，别用力", 500)
+    t1 = elapsed - PILOT_REST
+    if t1 < PILOT_SINGLE_N * PILOT_SINGLE_TRIAL:
+        trial = int(t1 // PILOT_SINGLE_TRIAL)
+        finger = PILOT_FINGERS[trial % len(PILOT_FINGERS)]
+        within = t1 - trial * PILOT_SINGLE_TRIAL
+        if within < 2.0:
+            return (f"p1-{trial}-press", f"👆 单指第{trial+1}次：按【{finger}】", 1400)
+        elif within < 3.0:
+            return (f"p1-{trial}-hold", f"✊ 保持【{finger}】", 1000)
+        else:
+            return (f"p1-{trial}-relax", f"🤲 松开【{finger}】，放松", 500)
+    t2 = t1 - PILOT_SINGLE_N * PILOT_SINGLE_TRIAL
+    if t2 < PILOT_GRIP_N * PILOT_GRIP_CYCLE:
+        trial = int(t2 // PILOT_GRIP_CYCLE)
+        within = t2 - trial * PILOT_GRIP_CYCLE
+        if within < 3.0:
+            return (f"p2-{trial}-grip", f"✊ 握力第{trial+1}次：全手握拳", 1600)
+        else:
+            return (f"p2-{trial}-relax", f"🤲 松开手", 500)
+    return ("p-end", "🖐 采集即将结束，放松", 500)
+
+
+def _bstage_phase(elapsed: float):
+    """按 B 阶段 §3.3 返回当前 (phase_key, label, freq)。phase_key 变化时才触发提示。
+
+    协议目标：让 adapter 学习「唯理腕带 EMG/IMU → ForceBand force → FSR」的跨设备映射，
+    因此不做固定百分比力度等级（人体无法稳定复现 25/50/75/100%），只引导连续自然力度变化。
+    """
+    # S0 静息 15s
+    if elapsed < BSTAGE_REST:
+        return ("b-s0-rest", "🖐 S0 静息：手腕放松平放，手指自然悬空，别用力", 500)
+
+    t = elapsed - BSTAGE_REST
+
+    # S1 五指独立自然力度（5指 × 3轮 = 15 次 × 8s）
+    #   每指只 2 个提示：加压5s（轻压→中等→最大舒适连续渐变）→ 释放3s；换指时靠
+    #   phase_key 变化自动触发蜂鸣+大字「换【某指】」，给足反应时间。
+    if t < BSTAGE_S1_N * BSTAGE_S1_TRIAL:
+        trial = int(t // BSTAGE_S1_TRIAL)
+        finger = BSTAGE_FINGERS[trial % len(BSTAGE_FINGERS)]   # 轮换 3 轮，每指出现 3 次
+        within = t - trial * BSTAGE_S1_TRIAL
+        if within < BSTAGE_S1_RAMP:
+            return (f"b-s1-{trial}-ramp",
+                    f"👆 S1【{finger}】：轻压 → 中等 → 最大舒适（连续渐变，别停）", 1200)
+        else:
+            return (f"b-s1-{trial}-release", f"🤲 S1【{finger}】：缓慢释放 → 回静止", 600)
+
+    t -= BSTAGE_S1_N * BSTAGE_S1_TRIAL
+
+    # S2 全手握力 4 次 × 6s（自然握紧2s → 保持2s → 放松2s），补充多肌肉协同 EMG pattern
+    if t < BSTAGE_S2_N * BSTAGE_S2_CYCLE:
+        trial = int(t // BSTAGE_S2_CYCLE)
+        within = t - trial * BSTAGE_S2_CYCLE
+        if within < BSTAGE_S2_GRIP:
+            return (f"b-s2-{trial}-grip", f"✊ S2 握力{trial+1}/4：自然握紧全手", 1400)
+        elif within < BSTAGE_S2_GRIP + BSTAGE_S2_HOLD:
+            return (f"b-s2-{trial}-hold", f"✊ S2 保持握力（自然舒适力度）", 1200)
+        else:
+            return (f"b-s2-{trial}-relax", f"🤲 S2 自然放松，松开手", 600)
+
+    t -= BSTAGE_S2_N * BSTAGE_S2_CYCLE
+
+    # S3 静息结尾 15s
+    if t < BSTAGE_S3:
+        return ("b-s3-rest", "🖐 S3 静息：放松，保持不动（供结尾 baseline）", 500)
+
+    # 余量 ~6s（放松/补采），已超出核心 174s
+    return ("b-tail", "🖐 核心动作完成，放松手腕；如需补采可自由换动作，等待结束", 500)
 
 
 def parse_emg_frame(data: bytes) -> list[float]:
@@ -58,10 +219,14 @@ def parse_emg_frame(data: bytes) -> list[float]:
 
 
 def parse_imu_frame(data: bytes) -> tuple[list[float], list[float]]:
-    """解析 BB 帧：前3ch 陀螺仪 rad/s, 后3ch 加速度 m/s²"""
+    """解析 BB 帧：前3ch 陀螺仪 rad/s, 后3ch 加速度 m/s²
+
+    注意：BB 帧载荷前 2 字节（byte5-6，即说明书第6页字节图「数字1-2」）是未标注字段，
+    不属于 gyro_x。gr_x 从 byte7-8（数字3-4）才开始，故偏移为 7 + ch*2（不是 5 + ch*2）。
+    """
     vals = []
     for ch in range(6):
-        offset = 5 + ch * 2
+        offset = 7 + ch * 2
         raw = int.from_bytes(data[offset:offset + 2], "big", signed=True)
         vals.append(raw)
     gyro = [v * GYRO_SCALE for v in vals[:3]]
@@ -70,14 +235,12 @@ def parse_imu_frame(data: bytes) -> tuple[list[float], list[float]]:
 
 
 def list_ports():
-    """列出所有可用串口"""
     print("可用串口：")
     for p in serial.tools.list_ports.comports():
         print(f"  {p.device} — {p.description} [{p.manufacturer or '未知'}]")
 
 
 def auto_detect_cp2102() -> str | None:
-    """自动检测 CP2102"""
     for p in serial.tools.list_ports.comports():
         if "CP210" in p.description or "Silicon Labs" in (p.manufacturer or ""):
             return p.device
@@ -85,7 +248,6 @@ def auto_detect_cp2102() -> str | None:
 
 
 def auto_detect_arduino() -> str | None:
-    """自动检测 Arduino"""
     for p in serial.tools.list_ports.comports():
         desc = p.description.lower()
         manu = (p.manufacturer or "").lower()
@@ -95,34 +257,93 @@ def auto_detect_arduino() -> str | None:
 
 
 # ═══════════════════════════════════════════════════════════════════
+# 数据质量指标（实测采样率，不假设固定 Hz）
+# ═══════════════════════════════════════════════════════════════════
+
+def _beep(freq: int = 1000, ms: int = 150) -> None:
+    """Windows 蜂鸣（跨平台降级为 \a）。用于节拍提示，与数据采集无关。"""
+    try:
+        import winsound
+        winsound.Beep(freq, ms)
+    except Exception:
+        print("\a", end="", flush=True)
+
+
+def _estimate_rate(ts: np.ndarray) -> float:
+    """实测采样率（Hz）= 线性拟合斜率倒数（抗串口成块到达）。
+
+    median 间隔会因成块塌缩到 ≈0（严重高估采样率），线性拟合反映
+    「N 帧跨越的总时长」，等价于首末帧计率的最小二乘稳健版。
+    """
+    ts = np.asarray(ts, dtype=np.float64)
+    if len(ts) < 2:
+        return float("nan")
+    k = np.arange(len(ts), dtype=np.float64)
+    slope = np.polyfit(k, ts, 1)[0]  # 平均接收周期（秒/帧）
+    return 1.0 / slope if slope > 0 else float("nan")
+
+
+def _rate_and_quality(ts: np.ndarray, label: str):
+    """从 host 时间戳实测采样率 + gap/jitter 统计（不假设任何固定 Hz）。"""
+    ts = np.asarray(ts, dtype=np.float64)
+    n = len(ts)
+    if n < 2:
+        print(f"  {label}: 样本不足（n={n}）")
+        return
+    dt = np.diff(ts)
+    dt_pos = dt[dt > 0]
+    n_dup = n - 1 - len(dt_pos)
+    if len(dt_pos) == 0:
+        print(f"  {label}: 无有效正间隔（所有时间戳相同）")
+        return
+    mean = dt_pos.mean() * 1000
+    med = np.median(dt_pos) * 1000
+    std = dt_pos.std() * 1000
+    rate_fit = _estimate_rate(ts)  # 线性拟合实测采样率（抗成块）
+    n_gap = int(np.sum(dt_pos > 2.2 * med)) if med > 0 else 0
+    print(f"  {label}:")
+    print(f"    帧数={n}  实测采样率={rate_fit:.1f}Hz (线性拟合)")
+    print(f"    间隔 mean={mean:.2f}ms  median={med:.2f}ms  std={std:.2f}ms")
+    print(f"    相邻重复时间戳={n_dup}  疑似丢帧/成块(>2.2×中位)={n_gap}")
+
+
+# ═══════════════════════════════════════════════════════════════════
 # 主采集
 # ═══════════════════════════════════════════════════════════════════
 
-def collect(emg_port: str, force_port: str, duration: float, name: str, out_dir: Path):
+def collect(emg_port: str, force_port: str | None, duration: float, name: str, out_dir: Path,
+            beat: bool = False, pilot: bool = False, bstage: bool = False):
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # ── 打开串口 ──
+    # ── 打开腕带串口 ──
     print(f"腕带串口: {emg_port} @ {EMG_BAUD}")
     ser_emg = serial.Serial(emg_port, EMG_BAUD, timeout=0.1)
     time.sleep(0.3)
     ser_emg.reset_input_buffer()
 
-    print(f"力传感器: {force_port} @ {FORCE_BAUD}")
-    ser_force = serial.Serial(force_port, FORCE_BAUD, timeout=0.1)
-    time.sleep(0.3)
-    ser_force.reset_input_buffer()
+    # ── 打开力传感器串口（可选；--no-force 时为 None，跳过 FSR 全链路）──
+    ser_force = None
+    if force_port:
+        print(f"力传感器: {force_port} @ {FORCE_BAUD}")
+        ser_force = serial.Serial(force_port, FORCE_BAUD, timeout=0.1)
+        time.sleep(0.3)
+        ser_force.reset_input_buffer()
 
     # ── 缓冲区 ──
     emg_buf = bytearray()
     force_line_buf = ""
 
-    emg_frames: list[tuple[float, np.ndarray]] = []    # (timestamp, emg_8ch_uV)
-    imu_frames: list[tuple[float, np.ndarray]] = []    # (timestamp, imu_6d: acc3+gyro3)
-    force_rows: list[tuple[float, np.ndarray]] = []    # (timestamp, force_5ch_adc_raw)
+    # host 时间戳统一用 perf_counter（单调时钟），作为共同时间基准；
+    # 同时每帧记录墙上时钟 host_ts（time.time() epoch），供绝对时间对齐。
+    emg_frames: list[tuple[float, float, int, int, np.ndarray, bytes]] = []  # (ts_perf, host_ts_wall, rx_idx, sn, emg_8ch_uV, raw29)
+    imu_frames: list[tuple[float, float, int, int, np.ndarray, bytes]] = []  # (ts_perf, host_ts_wall, rx_idx, sn, imu_6d, raw29)
+    force_rows: list[tuple[int, float, np.ndarray]] = []   # (device_ms, host_s, adc_8ch a0..a7)
 
-    t0 = time.time()
-    last_status = t0
+    t0 = time.perf_counter()
+    t0_epoch = time.time()   # 采集起始墙上时钟（供 host_ts 参考）
+    last_status = time.perf_counter()
     emg_count = imu_count = force_count = 0
+    emg_rx_idx = imu_rx_idx = 0  # host 侧接收序号（非 device packet ID）
 
     # ── 倒计时提示 ──
     print(f"\n{'='*55}")
@@ -134,16 +355,59 @@ def collect(emg_port: str, force_port: str, duration: float, name: str, out_dir:
     print(f"  ▶ 开始！")
     print(f"{'='*55}\n")
 
-    t_start = time.time()
+    # 倒计时结束后、正式采集前，清空两端缓冲，避免把倒计时期间积压的帧算进本 session
+    ser_emg.reset_input_buffer()
+    if ser_force is not None:
+        ser_force.reset_input_buffer()
+
+    t_start = time.perf_counter()
+
+    # 节拍提示状态（纯 UI，不影响数据/时间戳）
+    prev_phase = None
+    if bstage:
+        print(f"\n  🥁 B 阶段协议：S0 静息{BSTAGE_REST:.0f}s → S1 五指独立自然力度{BSTAGE_S1_N}次"
+              f"(每指{BSTAGE_S1_TRIAL:.0f}s×{BSTAGE_S1_ROUNDS}轮) → S2 全手握力{BSTAGE_S2_N}次"
+              f"(每{BSTAGE_S2_CYCLE:.0f}s) → S3 静息{BSTAGE_S3:.0f}s")
+        print(f"     ✨ 不要求固定百分比力度，按提示做「轻压→中等→最大舒适→缓慢释放」连续渐变。\n")
+    elif pilot:
+        print(f"\n  🥁 pilot 协议：P0 静息{PILOT_REST:.0f}s → P1 单指{PILOT_SINGLE_N}次(每{PILOT_SINGLE_TRIAL:.0f}s) → P2 握力{PILOT_GRIP_N}次(每{PILOT_GRIP_CYCLE:.0f}s)")
+        print(f"     屏幕会逐段喊「按哪个手指」，听到/看到提示就照做，其余时间放松。\n")
+    elif beat:
+        print(f"\n  🥁 节拍协议：静止{BEAT_REST:.0f}s → 突然握拳{BEAT_GRIP:.0f}s → 保持{BEAT_HOLD:.0f}s → 释放{BEAT_RELAX:.0f}s，循环")
+        print(f"     听到「握拳」蜂鸣就突然最大用力按压 FSR，「保持」维持力，「释放」完全松开。\n")
 
     try:
-        while time.time() - t_start < duration:
+        while time.perf_counter() - t_start < duration:
+            # ── 节拍提示 ──
+            if beat or pilot or bstage:
+                eb = time.perf_counter() - t_start
+                if bstage:
+                    phase, label, freq = _bstage_phase(eb)
+                    beep_ms = 250
+                elif pilot:
+                    phase, label, freq = _pilot_phase(eb)
+                    beep_ms = 250
+                else:
+                    tc = eb % BEAT_CYCLE
+                    if tc < BEAT_REST:
+                        phase, label, freq = 0, "🖐 静止（放松，别按）", 600
+                    elif tc < BEAT_REST + BEAT_GRIP:
+                        phase, label, freq = 1, "⚡ 突然最大握拳！快速用力按压 FSR！", 1600
+                    elif tc < BEAT_REST + BEAT_GRIP + BEAT_HOLD:
+                        phase, label, freq = 2, "✊ 保持最大力！", 1200
+                    else:
+                        phase, label, freq = 3, "🤲 完全释放（松开手）", 500
+                    beep_ms = 300 if phase == 1 else (200 if phase == 2 else 120)
+                if phase != prev_phase:
+                    print(f"\n  [{eb:.0f}s] {label}", flush=True)
+                    _beep(freq, beep_ms)
+                    prev_phase = phase
+
             # ── 读腕带串口 ──
             chunk = ser_emg.read(ser_emg.in_waiting or 1)
             if chunk:
                 emg_buf.extend(chunk)
 
-            # 解析腕带帧
             while True:
                 idx = emg_buf.find(FRAME_HEADER)
                 if idx == -1:
@@ -159,49 +423,64 @@ def collect(emg_port: str, force_port: str, duration: float, name: str, out_dir:
 
                 frame = bytes(emg_buf[:frame_len])
                 emg_buf = emg_buf[frame_len:]
-                now = time.time() - t0
+                now = time.perf_counter() - t0
+                wall = time.time()
 
                 if marker == EMG_MARKER:
-                    emg_frames.append((now, np.array(parse_emg_frame(frame), dtype=np.float32)))
+                    emg_frames.append((now, wall, emg_rx_idx, frame[4],
+                                       np.array(parse_emg_frame(frame), dtype=np.float32),
+                                       frame))
+                    emg_rx_idx += 1
                     emg_count += 1
                 elif marker == IMU_MARKER:
                     gyro, acc = parse_imu_frame(frame)
-                    imu_frames.append((now, np.array(acc + gyro, dtype=np.float32)))
+                    # 存原始 6 维 [ax, ay, az, gx, gy, gz]（acc 前 3，gyro 后 3）
+                    imu_raw = np.array(
+                        [acc[0], acc[1], acc[2], gyro[0], gyro[1], gyro[2]],
+                        dtype=np.float32,
+                    )
+                    imu_frames.append((now, wall, imu_rx_idx, frame[4], imu_raw, frame))
+                    imu_rx_idx += 1
                     imu_count += 1
                 else:
                     emg_buf = emg_buf[1:]
 
-            # ── 读 Arduino 串口 ──
-            fchunk = ser_force.read(ser_force.in_waiting or 1)
-            if fchunk:
-                force_line_buf += fchunk.decode("utf-8", errors="replace")
-                while "\n" in force_line_buf:
-                    line, force_line_buf = force_line_buf.split("\n", 1)
-                    line = line.strip()
-                    parts = line.split(",")
-                    if len(parts) == 5:
-                        try:
-                            vals = [float(p) for p in parts]
-                            force_rows.append((time.time() - t0, np.array(vals, dtype=np.float32)))
-                            force_count += 1
-                        except ValueError:
-                            pass  # 跳过格式错误的行
+            # ── 读 Arduino 串口（可选；--no-force 时 ser_force=None，整段跳过）──
+            if ser_force is not None:
+                fchunk = ser_force.read(ser_force.in_waiting or 1)
+                if fchunk:
+                    force_line_buf += fchunk.decode("utf-8", errors="replace")
+                    while "\n" in force_line_buf:
+                        line, force_line_buf = force_line_buf.split("\n", 1)
+                        line = line.strip()
+                        if not line or line.startswith("#"):
+                            continue  # 跳过 banner / 空行
+                        parts = line.split(",")
+                        if len(parts) == 9:  # t_ms,v0..v7
+                            try:
+                                device_ms = int(parts[0])
+                                adc8 = np.array([float(p) for p in parts[1:]], dtype=np.float32)
+                                force_rows.append((device_ms, time.perf_counter() - t0, adc8))
+                                force_count += 1
+                            except ValueError:
+                                pass
 
             # ── 每秒状态 ──
-            if time.time() - last_status >= 1.0:
-                elapsed = time.time() - t_start
+            if time.perf_counter() - last_status >= 1.0:
+                elapsed = time.perf_counter() - t_start
                 print(f"  [{elapsed:.0f}s/{duration}s]  "
                       f"EMG:{emg_count}  IMU:{imu_count}  Force:{force_count}")
-                last_status = time.time()
+                last_status = time.perf_counter()
 
     except KeyboardInterrupt:
         print("\n⚠️  手动中断")
 
     finally:
         ser_emg.close()
-        ser_force.close()
+        if ser_force is not None:
+            ser_force.close()
 
-    elapsed = time.time() - t_start
+    elapsed = time.perf_counter() - t_start
     print(f"\n✅ 采集结束  |  {elapsed:.1f}s  |  "
           f"EMG={emg_count}帧  IMU={imu_count}帧  Force={force_count}行")
 
@@ -210,60 +489,126 @@ def collect(emg_port: str, force_port: str, duration: float, name: str, out_dir:
         print("\n❌ EMG 数据量太少（<100 帧），请检查：")
         print("   1. 腕带是否已开机？指示灯是否长亮？")
         print("   2. COM 口是否正确？运行 python collect_sync.py --list-ports 查看")
-        print("   3. 8.9秒截断问题是否已解决？")
         return
-    if force_count < 5:
+    if ser_force is not None and force_count < 5:
         print("\n⚠️  力传感器数据量太少（<5 行），请检查：")
         print("   1. Arduino 是否已连接？COM 口是否正确？")
-        print("   2. Arduino 是否已烧录 arduino_fsr_reader.ino？")
-        print("   3. 可在 Arduino IDE 的串口监视器中查看是否有数据输出")
+        print("   2. 固件是否已烧录 fsr_baremetal/firmware.c (v2)？")
+        return
+    if ser_force is None and force_count == 0:
+        print("\nℹ️  本次为无 FSR 模式（--no-force），仅采集 EMG + IMU。")
 
-    # ── 保存 HDF5（唯理原始数据） ──
-    raw_hdf5 = out_dir / f"{name}_raw.hdf5"
-    print(f"\n💾 保存 → {raw_hdf5}")
-    with h5py.File(raw_hdf5, "w") as h5:
-        g = h5.create_group("weili/timeseries")
-        ts_emg = np.array([f[0] for f in emg_frames], dtype=np.float64)
-        emg_arr = np.stack([f[1] for f in emg_frames]).astype(np.float32)
-        g.create_dataset("timestamps", data=ts_emg)
-        g.create_dataset("emg", data=emg_arr)
-        # IMU 按时间戳对齐（取最近的 IMU 帧）
-        if imu_frames:
-            ts_imu = np.array([f[0] for f in imu_frames])
-            imu_arr = np.stack([f[1] for f in imu_frames]).astype(np.float32)
-            # 对齐到 EMG 时间戳
-            imu_aligned = np.zeros((len(ts_emg), 6), dtype=np.float32)
-            for i, t in enumerate(ts_emg):
-                j = np.argmin(np.abs(ts_imu - t))
-                imu_aligned[i] = imu_arr[j]
-            g.create_dataset("imu_raw", data=imu_aligned)
-        else:
-            g.create_dataset("imu_raw", data=np.zeros((len(ts_emg), 6), dtype=np.float32))
+    # ═══════════════════════════════════════════════════════════════
+    # 落盘：原生数据，零处理，不重建时间轴。
+    # EMG / IMU / FSR 各自独立保存，每个样本只带 host 接收时间戳。
+    # ═══════════════════════════════════════════════════════════════
 
-    print(f"   timestamps: {ts_emg.shape}, emg: {emg_arr.shape}, imu_raw: ({len(ts_emg)}, 6)")
+    # 帧元组顺序：(ts_perf, host_ts_wall, rx_idx, sn, data, raw29)
+    ts_emg = np.array([f[0] for f in emg_frames], dtype=np.float64)   # host perf_counter 接收时间（相对 t0）
+    host_ts_emg = np.array([f[1] for f in emg_frames], dtype=np.float64)  # host 墙上时钟 epoch 秒
+    rxidx_emg = np.array([f[2] for f in emg_frames], dtype=np.uint32)
+    sn_emg = np.array([f[3] for f in emg_frames], dtype=np.uint8)
+    emg_arr = np.stack([f[4] for f in emg_frames]).astype(np.float32)
+    raw_emg = np.stack([np.frombuffer(f[5], dtype=np.uint8) for f in emg_frames])
 
-    # ── 保存 Force CSV ──
-    force_csv = out_dir / f"{name}_force.csv"
-    print(f"💾 保存 → {force_csv}")
-    with open(force_csv, "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["timestamp", "thumb_raw", "index_raw", "middle_raw", "ring_raw", "pinky_raw"])
-        for ts, vals in force_rows:
-            w.writerow([f"{ts:.6f}"] + [f"{v:.0f}" for v in vals])
+    ts_imu = np.array([f[0] for f in imu_frames], dtype=np.float64)
+    host_ts_imu = np.array([f[1] for f in imu_frames], dtype=np.float64)
+    rxidx_imu = np.array([f[2] for f in imu_frames], dtype=np.uint32)
+    sn_imu = np.array([f[3] for f in imu_frames], dtype=np.uint8)
+    imu_arr = np.stack([f[4] for f in imu_frames]).astype(np.float32)
+    raw_imu = np.stack([np.frombuffer(f[5], dtype=np.uint8) for f in imu_frames])
 
-    print(f"   {force_count} 行力传感器数据")
+    dev_force = np.array([f[0] for f in force_rows], dtype=np.int64)
+    host_force = np.array([f[1] for f in force_rows], dtype=np.float64)
+    force_arr = np.stack([f[2] for f in force_rows]).astype(np.float32) if force_rows else np.empty((0, 8), dtype=np.float32)
 
-    # ── 快速统计 ──
+    # ── 保存原始 HDF5（EMG / IMU 分组独立，各自 host 接收时间戳）──
+    hdf5_path = out_dir / f"{name}_raw.hdf5"
+    print(f"\n💾 保存原始数据 → {hdf5_path}")
+    with h5py.File(hdf5_path, "w") as h5:
+        g_emg = h5.create_group("weili/emg")
+        g_emg.create_dataset("ts", data=ts_emg, dtype="float64")
+        g_emg.create_dataset("host_ts", data=host_ts_emg, dtype="float64")
+        g_emg.create_dataset("rx_idx", data=rxidx_emg, dtype="uint32")
+        g_emg.create_dataset("sn", data=sn_emg, dtype="uint8")
+        g_emg.create_dataset("data", data=emg_arr, dtype="float32")
+        g_emg.create_dataset("raw", data=raw_emg, dtype="uint8")
+
+        g_imu = h5.create_group("weili/imu")
+        g_imu.create_dataset("ts", data=ts_imu, dtype="float64")
+        g_imu.create_dataset("host_ts", data=host_ts_imu, dtype="float64")
+        g_imu.create_dataset("rx_idx", data=rxidx_imu, dtype="uint32")
+        g_imu.create_dataset("sn", data=sn_imu, dtype="uint8")
+        g_imu.create_dataset("data", data=imu_arr, dtype="float32")
+        g_imu.create_dataset("raw", data=raw_imu, dtype="uint8")
+
+        h5.attrs["source"] = "唯理EMG腕带 + Arduino FSR 8ch v2（零处理，无固定采样率假设）"
+        h5.attrs["host_clock"] = "time.perf_counter() 单调时钟（相对 t0），单位秒；host_ts = time.time() 墙上 epoch 秒"
+        h5.attrs["timeline_note"] = (
+            "emg/ts、imu/ts = host 逐包接收时间（相对 t0），即各流唯一时间轴；"
+            "host_ts = 同帧墙上时钟（Unix epoch 秒），与 ts 同一时刻采样可互相换算；"
+            "不重建时间轴、不假设固定采样率，实际采样率由 sync_check.py 依据 ts 实测；"
+            "rx_idx = host 侧接收序号；sn = 硬件 device packet SN（第5字节，供丢包检测）；"
+            "raw = N×29 uint8 原始帧（含 D2D2D2+marker+SN+载荷），可随时按新协议重新解析"
+        )
+        h5.attrs["emg_count"] = emg_count
+        h5.attrs["imu_count"] = imu_count
+        h5.attrs["force_count"] = force_count
+    print(f"   weili/emg: ts={ts_emg.shape}, host_ts={host_ts_emg.shape}, raw={raw_emg.shape}, data={emg_arr.shape}")
+    print(f"   weili/imu: ts={ts_imu.shape}, host_ts={host_ts_imu.shape}, raw={raw_imu.shape}, data={imu_arr.shape}")
+
+    # ── 保存 FSR CSV（含 device_ms + host_s，8 通道 ADC 原始值，未重排未标定）──
+    csv_path = out_dir / f"{name}_force.csv"
+    if force_rows:
+        print(f"💾 保存 FSR 原始 → {csv_path}")
+        with open(csv_path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["device_ms", "host_s"] + [f"a{i}" for i in range(8)])
+            for i in range(len(dev_force)):
+                w.writerow(
+                    [f"{dev_force[i]}", f"{host_force[i]:.6f}"]
+                    + [f"{v:.0f}" for v in force_arr[i]]
+                )
+    else:
+        print("ℹ️  无 FSR 数据，跳过 {name}_force.csv")
+
+    # ── 数据质量报告（实测采样率 + 丢包，不假设固定 Hz）──
     print(f"\n{'─'*50}")
-    print(f"  快速统计:")
-    print(f"  EMG  范围: [{emg_arr.min():.0f}, {emg_arr.max():.0f}] μV")
-    print(f"  EMG  均值: {emg_arr.mean():.1f} μV")
-    if force_count >= 5:
-        f_arr = np.stack([f[1] for f in force_rows])
-        print(f"  Force 范围: [{f_arr.min():.0f}, {f_arr.max():.0f}] ADC raw")
-        print(f"  Force 均值: {f_arr.mean():.1f} ADC raw")
+    print(f"  数据质量报告（实测采样率 + 丢包，不假设固定 Hz）")
     print(f"{'─'*50}")
-    print(f"\n✅ {name} 采集完成！")
+    _rate_and_quality(ts_emg, "腕带 EMG (host 接收时间)")
+    _rate_and_quality(ts_imu, "腕带 IMU (host 接收时间)")
+
+    # 合并 SN 真丢包检测：EMG+IMU 按 host 接收时间排序后，SN 应严格 +1（mod 256）
+    if emg_count >= 1 and imu_count >= 1:
+        merged = [(ts_emg[i], sn_emg[i]) for i in range(emg_count)]
+        merged += [(ts_imu[i], sn_imu[i]) for i in range(imu_count)]
+        merged.sort()
+        msn = np.array([s for _, s in merged], dtype=np.int16)
+        dmsn = np.diff(msn) % 256
+        n_drop = int(np.sum(dmsn > 1))
+        print(f"  合并 SN 丢包检测: 总帧={len(msn)}，SN 跳变>1 的帧数={n_drop}"
+              f"（0=零丢包，>0 表示存在真实丢包/串口溢流）")
+
+    if force_count >= 2:
+        _rate_and_quality(host_force, "FSR (host 口径)")
+        dev_s = dev_force / 1000.0
+        _rate_and_quality(dev_s, "FSR (device 口径)")
+        # device-host 时钟漂移：线性拟合 host_s ≈ a·(device_ms/1000) + b
+        if len(dev_s) >= 3:
+            a, b = np.polyfit(dev_s, host_force, 1)
+            resid = host_force - (a * dev_s + b)
+            print(f"  FSR device-host 时钟映射: host = {a:.6f}·device + {b:.3f}s")
+            print(f"    斜率 a 偏离 1.0 = {abs(a - 1.0) * 1e6:.1f} ppm（≈晶振差）")
+            print(f"    拟合残差 std = {resid.std()*1000:.2f} ms")
+
+    print(f"\n  EMG 范围: [{emg_arr.min():.0f}, {emg_arr.max():.0f}] μV")
+    print(f"  EMG DC偏置(每通道均值): {[f'{v:.1f}' for v in emg_arr.mean(axis=0)]} μV")
+    if force_count >= 5:
+        print(f"  FSR 范围: [{force_arr.min():.0f}, {force_arr.max():.0f}] ADC raw")
+    print(f"{'─'*50}")
+    print(f"\n✅ {name} 原始采集完成！")
+    print(f"   下一步：cd ../02_处理 && python sync_check.py --name {name}")
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -272,20 +617,28 @@ def collect(emg_port: str, force_port: str, duration: float, name: str, out_dir:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="双串口同步采集：唯理 EMG 腕带 + Arduino FSR 力传感器",
+        description="双串口同步采集：唯理 EMG 腕带 + Arduino FSR 力传感器（零处理，不重建时间轴）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
   python collect_sync.py --name session_01 --duration 25
-  python collect_sync.py --name session_01 --duration 25 --emg-port COM5 --force-port COM6
+  python collect_sync.py --name session_01 --duration 25 --emg-port COM4 --force-port COM5
   python collect_sync.py --list-ports
         """,
     )
     parser.add_argument("--name", type=str, default="session_01", help="输出文件名前缀")
     parser.add_argument("--duration", type=float, default=25.0, help="采集时长（秒），默认 25")
-    parser.add_argument("--emg-port", type=str, default=None, help="腕带 CP2102 串口（如 COM5），不指定则自动检测")
-    parser.add_argument("--force-port", type=str, default=None, help="Arduino 串口（如 COM6），不指定则自动检测")
+    parser.add_argument("--emg-port", type=str, default=None, help="腕带 CP2102 串口（如 COM4），不指定则自动检测")
+    parser.add_argument("--force-port", type=str, default=None, help="Arduino 串口（如 COM5），不指定则自动检测")
+    parser.add_argument("--no-force", action="store_true",
+                        help="无 FSR 力传感器模式（仅采集 EMG + IMU）。静止/动作验证测试无需 FSR 时使用")
     parser.add_argument("--output-dir", type=str, default=None, help="输出目录，默认 ./data/calibration/")
+    parser.add_argument("--beat", action="store_true",
+                        help="启用节拍提示（静息→握力→放松循环，蜂鸣+文字）。sync_test 同步验证建议开启")
+    parser.add_argument("--pilot", action="store_true",
+                        help="启用 pilot 节奏提示（P0静息30s→P1单指10次→P2握力5次，蜂鸣+文字）。pilot 采集建议开启")
+    parser.add_argument("--bstage", action="store_true",
+                        help="启用 B 阶段节奏提示（S0静息15s→S1五指独立自然力度15次→S2全手握力4次→S3静息15s，蜂鸣+文字）")
     parser.add_argument("--list-ports", action="store_true", help="列出所有可用串口后退出")
     args = parser.parse_args()
 
@@ -293,35 +646,39 @@ def main():
         list_ports()
         return
 
-    # 自动检测串口
     emg_port = args.emg_port or auto_detect_cp2102()
-    force_port = args.force_port or auto_detect_arduino()
+    if args.no_force:
+        force_port = None
+    else:
+        force_port = args.force_port or auto_detect_arduino()
 
     if emg_port is None:
         print("❌ 未检测到 CP2102（唯理腕带）！")
-        print("   请确认：1) 腕带已开机  2) USB 蓝牙接收器已插入")
-        print("   运行 --list-ports 查看所有串口，然后用 --emg-port 手动指定")
+        print("   请确认：1) 腕带已开机  2) 接收器已插入")
+        print("   运行 --list-ports 查看，用 --emg-port 手动指定")
         sys.exit(1)
 
-    if force_port is None:
+    if force_port is None and not args.no_force:
         print("❌ 未检测到 Arduino！")
         print("   请确认：1) Arduino 已连接  2) 驱动已安装")
-        print("   运行 --list-ports 查看所有串口，然后用 --force-port 手动指定")
+        print("   运行 --list-ports 查看，用 --force-port 手动指定")
+        print("   或加 --no-force 跳过 FSR（仅采集 EMG + IMU）")
         sys.exit(1)
 
-    if emg_port == force_port:
-        print(f"⚠️  腕带和 Arduino 检测到了同一个串口 ({emg_port})，这通常不对。")
-        print("   请用 --emg-port 和 --force-port 分别指定。")
+    if force_port is not None and emg_port == force_port:
+        print(f"⚠️  腕带和 Arduino 检测到同一个串口 ({emg_port})，请分别指定。")
         sys.exit(1)
 
-    # 输出目录
     if args.output_dir:
         out_dir = Path(args.output_dir)
     else:
         out_dir = Path(__file__).resolve().parent / "data" / "calibration"
 
-    print(f"腕带: {emg_port}  |  力传感器: {force_port}")
-    print(f"时长: {args.duration}s  |  输出: {out_dir / args.name}_*.*\n")
+    if force_port:
+        print(f"腕带: {emg_port}  |  力传感器: {force_port}")
+    else:
+        print(f"腕带: {emg_port}  |  力传感器: 无（--no-force）")
+    print(f"时长: {args.duration}s  |  输出: {out_dir / (args.name + '_raw.hdf5 / _force.csv')}\n")
 
     collect(
         emg_port=emg_port,
@@ -329,6 +686,9 @@ def main():
         duration=args.duration,
         name=args.name,
         out_dir=out_dir,
+        beat=args.beat,
+        pilot=args.pilot,
+        bstage=args.bstage,
     )
 
 

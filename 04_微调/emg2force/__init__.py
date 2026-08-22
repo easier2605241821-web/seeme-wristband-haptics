@@ -1,4 +1,8 @@
-"""emg2force — fingertip force estimation from inertial sEMG.
+"""emg2force — EMG+IMU → normalized FSR ADC response (sensor response adaptation).
+
+The package/class names ("emg2force", ``ForcePredictionModule``, etc.) are
+legacy names kept for released-checkpoint compatibility; the current task target
+is a normalized FSR ADC response, NOT physical Newtons.
 
 Public API:
     load_model(config="dinov2"|..., device=...) -> ready-to-eval module
