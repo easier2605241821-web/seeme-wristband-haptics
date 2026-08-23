@@ -133,6 +133,86 @@ BSTAGE_S3 = 15.0                  # S3 静息结尾
 BSTAGE_CORE = (BSTAGE_REST + BSTAGE_S1_N * BSTAGE_S1_TRIAL
                + BSTAGE_S2_N * BSTAGE_S2_CYCLE + BSTAGE_S3)   # 15+120+24+15 = 174s 核心动作
 
+# ═══════════════════════════════════════════════════════════════════
+# Level 2 小数据协议（化妆力度状态：轻/正常/过重）
+#   目标不是 ForceBand 迁移，也不是预测绝对牛顿；目标是用 EMG+IMU 学习
+#   task-specific 的 force state。FSR A0-A4 作为相对标签，A5-A7 只记录不做标签。
+#   协议覆盖：
+#     S0 静息 → S1 五指单指轻/正常/重 → S2 化妆捏持轻/正常/重
+#     → S3 打粉轻/正常/重/快 → S4 负样本（甩手/抬腕/屈腕等不该触发）
+# ═══════════════════════════════════════════════════════════════════
+L2_FINGER_CH = {"小指": "A0", "无名指": "A1", "中指": "A2", "食指": "A3", "拇指": "A4"}
+L2_LEVELS = ["轻", "正常", "重"]
+L2_SINGLE_FINGERS = ["拇指", "食指", "中指", "无名指", "小指"]
+L2_PINCH_TASKS = [
+    ("拇指+食指捏工具", "A4+A3"),
+    ("拇指+中指捏工具", "A4+A2"),
+    ("拇指+食指+中指三指捏", "A4+A3+A2"),
+]
+L2_TAP_TASKS = [
+    ("轻拍粉扑", "轻"),
+    ("正常拍粉扑", "正常"),
+    ("重拍粉扑", "重"),
+    ("快速连续拍", "快"),
+]
+L2_NEGATIVE_TASKS = ["自然悬放", "轻甩手", "抬腕", "屈腕", "张手", "旋腕"]
+
+
+def _build_l2_schedule() -> list[dict]:
+    rows: list[dict] = []
+    t = 0.0
+
+    def add(duration: float, phase: str, task: str, target: str = "",
+            force_level: str = "", expected_fsr: str = "", active: int = 1,
+            note: str = ""):
+        nonlocal t
+        rows.append({
+            "start_s": t,
+            "end_s": t + duration,
+            "phase": phase,
+            "task": task,
+            "target": target,
+            "force_level": force_level,
+            "expected_fsr": expected_fsr,
+            "active": active,
+            "note": note,
+        })
+        t += duration
+
+    add(20.0, "S0_rest", "静息 baseline", active=0, note="手腕放松平放，五指不要用力")
+
+    for rep in range(3):
+        for finger in L2_SINGLE_FINGERS:
+            for level in L2_LEVELS:
+                add(3.0, "S1_single_finger", "单指按压", finger, level, L2_FINGER_CH[finger],
+                    1, f"第{rep + 1}轮：只按{finger}，力度={level}")
+                add(2.0, "rest_between_trials", "放松", active=0, note="完全松开，准备下一次")
+
+    for rep in range(3):
+        for task, fsr in L2_PINCH_TASKS:
+            for level in L2_LEVELS:
+                add(3.0, "S2_tool_pinch", task, task, level, fsr, 1,
+                    f"第{rep + 1}轮：模拟拿笔/刷具，力度={level}")
+                add(2.0, "rest_between_trials", "放松", active=0, note="完全松开，准备下一次")
+
+    for rep in range(3):
+        for task, level in L2_TAP_TASKS:
+            add(5.0, "S3_powder_tap", task, "粉扑/粉刷", level, "IMU+A0-A4", 1,
+                f"第{rep + 1}轮：{task}")
+            add(3.0, "rest_between_trials", "放松", active=0, note="手停住，准备下一段")
+
+    for task in L2_NEGATIVE_TASKS:
+        add(8.0, "S4_negative", task, task, "负样本", "", 1,
+            "这是不该触发过重提醒的动作")
+        add(2.0, "rest_between_trials", "放松", active=0, note="回到静止")
+
+    add(15.0, "S5_rest", "静息结尾", active=0, note="放松不动，作为结尾 baseline")
+    return rows
+
+
+L2_SCHEDULE = _build_l2_schedule()
+L2_TOTAL = L2_SCHEDULE[-1]["end_s"]
+
 
 def _pilot_phase(elapsed: float):
     """按 pilot 协议返回当前 (phase_key, label, freq)。phase_key 变化时才触发提示。"""
@@ -206,6 +286,51 @@ def _bstage_phase(elapsed: float):
 
     # 余量 ~6s（放松/补采），已超出核心 174s
     return ("b-tail", "🖐 核心动作完成，放松手腕；如需补采可自由换动作，等待结束", 500)
+
+
+def _l2_phase(elapsed: float):
+    """Level 2 小数据协议提示。返回 (phase_key, label, freq)。"""
+    for idx, row in enumerate(L2_SCHEDULE):
+        if row["start_s"] <= elapsed < row["end_s"]:
+            remain = row["end_s"] - elapsed
+            if row["active"]:
+                if row["phase"] == "S1_single_finger":
+                    label = (f"👆 L2 单指：{row['target']}｜{row['force_level']}｜"
+                             f"{row['expected_fsr']}｜剩{remain:.0f}s")
+                    freq = 1400 if row["force_level"] == "重" else 1100
+                elif row["phase"] == "S2_tool_pinch":
+                    label = f"🖊 L2 捏持：{row['task']}｜{row['force_level']}｜剩{remain:.0f}s"
+                    freq = 1300 if row["force_level"] == "重" else 1000
+                elif row["phase"] == "S3_powder_tap":
+                    label = f"🥁 L2 打粉：{row['task']}｜剩{remain:.0f}s"
+                    freq = 1500 if row["force_level"] in ("重", "快") else 1000
+                elif row["phase"] == "S4_negative":
+                    label = f"🧪 L2 负样本：{row['task']}｜不要刻意用力｜剩{remain:.0f}s"
+                    freq = 800
+                else:
+                    label = f"🖐 {row['task']}｜剩{remain:.0f}s"
+                    freq = 600
+            else:
+                label = f"🤲 L2 放松/静息：{row['task']}｜剩{remain:.0f}s"
+                freq = 500
+            return (f"l2-{idx}", label, freq)
+    return ("l2-end", "🖐 L2 核心动作完成，放松等待结束", 500)
+
+
+def _write_l2_labels(out_dir: Path, name: str) -> Path:
+    """保存 Level 2 协议时间标签，供后续训练切窗/打标签使用。"""
+    label_path = out_dir / f"{name}_labels.csv"
+    fields = ["start_s", "end_s", "phase", "task", "target", "force_level",
+              "expected_fsr", "active", "note"]
+    with open(label_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for row in L2_SCHEDULE:
+            out = dict(row)
+            out["start_s"] = f"{row['start_s']:.3f}"
+            out["end_s"] = f"{row['end_s']:.3f}"
+            w.writerow(out)
+    return label_path
 
 
 def parse_emg_frame(data: bytes) -> list[float]:
@@ -312,7 +437,7 @@ def _rate_and_quality(ts: np.ndarray, label: str):
 # ═══════════════════════════════════════════════════════════════════
 
 def collect(emg_port: str, force_port: str | None, duration: float, name: str, out_dir: Path,
-            beat: bool = False, pilot: bool = False, bstage: bool = False):
+            beat: bool = False, pilot: bool = False, bstage: bool = False, l2: bool = False):
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # ── 打开腕带串口 ──
@@ -364,7 +489,12 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
 
     # 节拍提示状态（纯 UI，不影响数据/时间戳）
     prev_phase = None
-    if bstage:
+    if l2:
+        print(f"\n  🥁 Level 2 小数据协议：约 {L2_TOTAL:.0f}s")
+        print("     S0 静息 → S1 五指单指轻/正常/重 → S2 化妆捏持轻/正常/重")
+        print("     → S3 打粉轻/正常/重/快 → S4 负样本（甩手/抬腕/屈腕等）→ S5 静息")
+        print("     ✨ FSR A0-A4 是标签；EMG 8ch 不需要人工对应手指。\n")
+    elif bstage:
         print(f"\n  🥁 B 阶段协议：S0 静息{BSTAGE_REST:.0f}s → S1 五指独立自然力度{BSTAGE_S1_N}次"
               f"(每指{BSTAGE_S1_TRIAL:.0f}s×{BSTAGE_S1_ROUNDS}轮) → S2 全手握力{BSTAGE_S2_N}次"
               f"(每{BSTAGE_S2_CYCLE:.0f}s) → S3 静息{BSTAGE_S3:.0f}s")
@@ -379,9 +509,12 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
     try:
         while time.perf_counter() - t_start < duration:
             # ── 节拍提示 ──
-            if beat or pilot or bstage:
+            if beat or pilot or bstage or l2:
                 eb = time.perf_counter() - t_start
-                if bstage:
+                if l2:
+                    phase, label, freq = _l2_phase(eb)
+                    beep_ms = 250
+                elif bstage:
                     phase, label, freq = _bstage_phase(eb)
                     beep_ms = 250
                 elif pilot:
@@ -572,6 +705,10 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
     else:
         print("ℹ️  无 FSR 数据，跳过 {name}_force.csv")
 
+    if l2:
+        label_path = _write_l2_labels(out_dir, name)
+        print(f"💾 保存 Level 2 标签 → {label_path}")
+
     # ── 数据质量报告（实测采样率 + 丢包，不假设固定 Hz）──
     print(f"\n{'─'*50}")
     print(f"  数据质量报告（实测采样率 + 丢包，不假设固定 Hz）")
@@ -639,12 +776,22 @@ def main():
                         help="启用 pilot 节奏提示（P0静息30s→P1单指10次→P2握力5次，蜂鸣+文字）。pilot 采集建议开启")
     parser.add_argument("--bstage", action="store_true",
                         help="启用 B 阶段节奏提示（S0静息15s→S1五指独立自然力度15次→S2全手握力4次→S3静息15s，蜂鸣+文字）")
+    parser.add_argument("--l2", action="store_true",
+                        help="启用 Level 2 小数据节奏提示（五指/捏持/打粉/负样本），并保存 {name}_labels.csv")
     parser.add_argument("--list-ports", action="store_true", help="列出所有可用串口后退出")
     args = parser.parse_args()
 
     if args.list_ports:
         list_ports()
         return
+
+    protocol_flags = [args.beat, args.pilot, args.bstage, args.l2]
+    if sum(bool(x) for x in protocol_flags) > 1:
+        print("❌ --beat / --pilot / --bstage / --l2 一次只能选一个协议")
+        sys.exit(1)
+
+    if args.l2 and args.duration == 25.0:
+        args.duration = L2_TOTAL
 
     emg_port = args.emg_port or auto_detect_cp2102()
     if args.no_force:
@@ -689,6 +836,7 @@ def main():
         beat=args.beat,
         pilot=args.pilot,
         bstage=args.bstage,
+        l2=args.l2,
     )
 
 
