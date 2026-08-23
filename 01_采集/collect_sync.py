@@ -529,6 +529,8 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
     l2_force_baseline_samples: list[np.ndarray] = []
     l2_force_baseline: np.ndarray | None = None
     l2_force_baseline_frozen = False
+    force_error: str | None = None
+    emg_error: str | None = None
 
     # ── 倒计时提示 ──
     print(f"\n{'='*55}")
@@ -641,7 +643,17 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
 
             # ── 读 Arduino 串口（可选；--no-force 时 ser_force=None，整段跳过）──
             if ser_force is not None:
-                fchunk = ser_force.read(ser_force.in_waiting or 1)
+                try:
+                    fchunk = ser_force.read(ser_force.in_waiting or 1)
+                except serial.SerialException as e:
+                    force_error = str(e)
+                    print(f"\n⚠️  FSR 串口读取中断，后续只继续采 EMG/IMU，并会保存已采 FSR：{force_error}", flush=True)
+                    try:
+                        ser_force.close()
+                    except serial.SerialException:
+                        pass
+                    ser_force = None
+                    fchunk = b""
                 if fchunk:
                     force_line_buf += fchunk.decode("utf-8", errors="replace")
                     while "\n" in force_line_buf:
@@ -684,6 +696,9 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
 
     except KeyboardInterrupt:
         print("\n⚠️  手动中断")
+    except serial.SerialException as e:
+        emg_error = str(e)
+        print(f"\n⚠️  腕带串口读取中断，将尝试保存已采数据：{emg_error}")
 
     finally:
         ser_emg.close()
@@ -693,6 +708,10 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
     elapsed = time.perf_counter() - t_start
     print(f"\n✅ 采集结束  |  {elapsed:.1f}s  |  "
           f"EMG={emg_count}帧  IMU={imu_count}帧  Force={force_count}行")
+    if force_error:
+        print(f"⚠️  FSR 串口曾中断：{force_error}")
+    if emg_error:
+        print(f"⚠️  腕带串口曾中断：{emg_error}")
 
     # ── 错误检查 ──
     if emg_count < 100:
@@ -700,12 +719,12 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
         print("   1. 腕带是否已开机？指示灯是否长亮？")
         print("   2. COM 口是否正确？运行 python collect_sync.py --list-ports 查看")
         return
-    if ser_force is not None and force_count < 5:
+    if force_port is not None and force_count < 5:
         print("\n⚠️  力传感器数据量太少（<5 行），请检查：")
         print("   1. Arduino 是否已连接？COM 口是否正确？")
         print("   2. 固件是否已烧录 fsr_baremetal/firmware.c (v2)？")
         return
-    if ser_force is None and force_count == 0:
+    if force_port is None and force_count == 0:
         print("\nℹ️  本次为无 FSR 模式（--no-force），仅采集 EMG + IMU。")
 
     # ═══════════════════════════════════════════════════════════════
@@ -764,6 +783,8 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
         h5.attrs["emg_count"] = emg_count
         h5.attrs["imu_count"] = imu_count
         h5.attrs["force_count"] = force_count
+        h5.attrs["force_error"] = force_error or ""
+        h5.attrs["emg_error"] = emg_error or ""
     print(f"   weili/emg: ts={ts_emg.shape}, host_ts={host_ts_emg.shape}, raw={raw_emg.shape}, data={emg_arr.shape}")
     print(f"   weili/imu: ts={ts_imu.shape}, host_ts={host_ts_imu.shape}, raw={raw_imu.shape}, data={imu_arr.shape}")
 
