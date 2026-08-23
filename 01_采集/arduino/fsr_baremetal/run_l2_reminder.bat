@@ -6,10 +6,8 @@ set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 
 set "HERE=%~dp0"
-for %%I in ("%HERE%..\..\..") do set "ROOT=%%~fI"
 set "PY=C:\Users\26052\.workbuddy\binaries\python\envs\default\Scripts\python.exe"
-set "SCRIPT=%ROOT%\03_推理\l2_realtime_reminder.py"
-set "MODEL=%ROOT%\03_推理\models\l2_reminder_s03_s04.json"
+set "LAUNCHER=%HERE%run_l2_reminder.py"
 
 cd /d "%HERE%"
 
@@ -18,8 +16,7 @@ echo SeeMe Level 2 - Real-time Reminder
 echo ============================================================
 echo Current dir: %CD%
 echo Python: %PY%
-echo Script: %SCRIPT%
-echo Model: %MODEL%
+echo Launcher: %LAUNCHER%
 echo.
 
 if not exist "%PY%" (
@@ -28,26 +25,13 @@ if not exist "%PY%" (
   exit /b 1
 )
 
-if not exist "%SCRIPT%" (
-  echo [ERROR] Script not found: %SCRIPT%
+if not exist "%LAUNCHER%" (
+  echo [ERROR] Launcher not found: %LAUNCHER%
   pause
   exit /b 1
 )
 
-if not exist "%MODEL%" (
-  echo [ERROR] Model not found: %MODEL%
-  echo Run: cd ..\..\..\02_处理 ^&^& python l2_train_deploy.py --names l2_s03 l2_s04
-  pause
-  exit /b 1
-)
-
-echo [START] 3s resting baseline, then model-based ok/remind prediction.
-echo [MODEL] ok = rest/negative/light/normal; remind = heavy/fast
-echo [OUTPUT] p(remind)^>=0.55 for 2 windows -^> strong vibration; 1 ok window -^> off
-echo [EXIT] Press Ctrl+C while running. The script will send motor OFF.
-echo.
-
-"%PY%" "%SCRIPT%" --model "%MODEL%" --emg-port COM4 --nano-port COM5
+"%PY%" "%LAUNCHER%" %*
 set "CODE=%ERRORLEVEL%"
 
 echo.
