@@ -143,6 +143,11 @@ BSTAGE_CORE = (BSTAGE_REST + BSTAGE_S1_N * BSTAGE_S1_TRIAL
 # ═══════════════════════════════════════════════════════════════════
 L2_FINGER_CH = {"小指": "A0", "无名指": "A1", "中指": "A2", "食指": "A3", "拇指": "A4"}
 L2_LEVELS = ["轻", "正常", "重"]
+L2_LEVEL_HINT = {
+    "轻": "目标 +80~200 ADC，刚明显接触，不要压到底",
+    "正常": "目标 +250~450 ADC，日常舒适力度",
+    "重": "目标 +500~650 ADC，明显用力但避免超过 680 饱和",
+}
 L2_SINGLE_FINGERS = ["拇指", "食指", "中指", "无名指", "小指"]
 L2_PINCH_TASKS = [
     ("拇指+食指捏工具", "A4+A3"),
@@ -296,10 +301,11 @@ def _l2_phase(elapsed: float):
             if row["active"]:
                 if row["phase"] == "S1_single_finger":
                     label = (f"👆 L2 单指：{row['target']}｜{row['force_level']}｜"
-                             f"{row['expected_fsr']}｜剩{remain:.0f}s")
+                             f"{row['expected_fsr']}｜{L2_LEVEL_HINT.get(row['force_level'], '')}｜剩{remain:.0f}s")
                     freq = 1400 if row["force_level"] == "重" else 1100
                 elif row["phase"] == "S2_tool_pinch":
-                    label = f"🖊 L2 捏持：{row['task']}｜{row['force_level']}｜剩{remain:.0f}s"
+                    label = (f"🖊 L2 捏持：{row['task']}｜{row['force_level']}｜"
+                             f"{L2_LEVEL_HINT.get(row['force_level'], '')}｜剩{remain:.0f}s")
                     freq = 1300 if row["force_level"] == "重" else 1000
                 elif row["phase"] == "S3_powder_tap":
                     label = f"🥁 L2 打粉：{row['task']}｜剩{remain:.0f}s"
