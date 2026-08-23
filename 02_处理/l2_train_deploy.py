@@ -43,9 +43,9 @@ def main() -> None:
     ap.add_argument("--stride-s", type=float, default=0.5)
     ap.add_argument("--l2", type=float, default=0.02)
     ap.add_argument("--max-iter", type=int, default=500)
-    ap.add_argument("--threshold", type=float, default=0.55,
+    ap.add_argument("--threshold", type=float, default=0.70,
                     help="default real-time p(remind) threshold saved into the model")
-    ap.add_argument("--confirm-windows", type=int, default=2)
+    ap.add_argument("--confirm-windows", type=int, default=3)
     ap.add_argument("--release-windows", type=int, default=1)
     args = ap.parse_args()
 

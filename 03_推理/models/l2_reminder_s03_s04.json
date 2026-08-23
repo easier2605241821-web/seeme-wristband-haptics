@@ -398,8 +398,8 @@
       "support": 348
     }
   ],
-  "reminder_threshold": 0.55,
-  "confirm_windows": 2,
+  "reminder_threshold": 0.7,
+  "confirm_windows": 3,
   "release_windows": 1,
   "notes": [
     "FSR is used only during data collection/labeling.",

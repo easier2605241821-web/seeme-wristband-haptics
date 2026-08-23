@@ -176,8 +176,8 @@ def main() -> None:
 
     window_s = float(model.get("window_s", 1.0))
     stride_s = float(args.runtime_stride_s or model.get("runtime_stride_s", 0.25))
-    threshold = float(args.threshold if args.threshold is not None else model.get("reminder_threshold", 0.55))
-    confirm_windows = int(args.confirm_windows if args.confirm_windows is not None else model.get("confirm_windows", 2))
+    threshold = float(args.threshold if args.threshold is not None else model.get("reminder_threshold", 0.70))
+    confirm_windows = int(args.confirm_windows if args.confirm_windows is not None else model.get("confirm_windows", 3))
     release_windows = int(args.release_windows if args.release_windows is not None else model.get("release_windows", 1))
 
     print("=" * 64)
