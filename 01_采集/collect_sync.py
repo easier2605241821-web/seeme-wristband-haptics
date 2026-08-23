@@ -233,6 +233,87 @@ def _build_l2_schedule() -> list[dict]:
 L2_SCHEDULE = _build_l2_schedule()
 L2_TOTAL = L2_SCHEDULE[-1]["end_s"]
 
+# ═══════════════════════════════════════════════════════════════════
+# Makeup-risk 最小补采协议（P0：化妆按压风险检测）
+#   收缩任务：不再覆盖五指泛化，只采「真实化妆按压是否过重」。
+#   仍使用已有 phase 名称，确保 02_处理 的 Level2/V2 teacher 管线可直接复用：
+#     S2_tool_pinch  = 稳态化妆按压/捏持
+#     S3_powder_tap  = 打粉冲击/连续拍
+#     S4_negative    = 不应提醒的动作伪影
+# ═══════════════════════════════════════════════════════════════════
+MR_INITIAL_REST_SEC = 20.0
+MR_PREP_SEC = 4.0
+MR_PRESS_SEC = 5.0
+MR_TAP_SEC = 7.0
+MR_NEGATIVE_SEC = 8.0
+MR_FINAL_REST_SEC = 15.0
+MR_BASELINE_SEC = 15.0
+MR_LEVELS = ["轻", "正常", "重"]
+MR_PRESS_TASKS = [
+    ("刷具按压-拇指食指", "A4+A3", "模拟拿刷具/笔状工具，在脸上按压"),
+    ("粉扑按压-三指", "A4+A3+A2", "模拟粉扑/海绵，拇指食指中指一起按压"),
+]
+MR_TAP_TASKS = [
+    ("轻拍粉扑", "轻"),
+    ("正常拍粉扑", "正常"),
+    ("重拍粉扑", "重"),
+    ("快速连续拍", "快"),
+]
+MR_NEGATIVE_TASKS = ["自然悬放", "轻甩手", "抬腕", "旋腕"]
+
+
+def _build_makeup_risk_schedule() -> list[dict]:
+    rows: list[dict] = []
+    t = 0.0
+
+    def add(duration: float, phase: str, task: str, target: str = "",
+            force_level: str = "", expected_fsr: str = "", active: int = 1,
+            note: str = ""):
+        nonlocal t
+        rows.append({
+            "start_s": t,
+            "end_s": t + duration,
+            "phase": phase,
+            "task": task,
+            "target": target,
+            "force_level": force_level,
+            "expected_fsr": expected_fsr,
+            "active": active,
+            "note": note,
+        })
+        t += duration
+
+    def prep(target: str, force_level: str = "", expected_fsr: str = "", note: str = ""):
+        add(MR_PREP_SEC, "prep_next_trial", "准备下一段", target, force_level, expected_fsr, 0, note)
+
+    add(MR_INITIAL_REST_SEC, "S0_rest", "静息 baseline", active=0,
+        note="手腕放松平放，五指不要用力；用于 EMG/IMU/FSR 基线")
+
+    for rep in range(3):
+        for task, fsr, note in MR_PRESS_TASKS:
+            for level in MR_LEVELS:
+                prep(task, level, fsr, f"下一段：{note}，力度={level}")
+                add(MR_PRESS_SEC, "S2_tool_pinch", task, task, level, fsr, 1,
+                    f"第{rep + 1}轮：{note}，力度={level}")
+
+    for rep in range(2):
+        for task, level in MR_TAP_TASKS:
+            prep("粉扑/粉刷", level, "IMU+A0-A4", f"下一段：{task}")
+            add(MR_TAP_SEC, "S3_powder_tap", task, "粉扑/粉刷", level, "IMU+A0-A4", 1,
+                f"第{rep + 1}轮：{task}")
+
+    for task in MR_NEGATIVE_TASKS:
+        prep(task, "负样本", "", f"下一段：{task}，自然做，不要刻意用力")
+        add(MR_NEGATIVE_SEC, "S4_negative", task, task, "负样本", "", 1,
+            "这是不该触发化妆按压风险提醒的动作")
+
+    add(MR_FINAL_REST_SEC, "S5_rest", "静息结尾", active=0, note="放松不动，作为结尾 baseline")
+    return rows
+
+
+MAKEUP_RISK_SCHEDULE = _build_makeup_risk_schedule()
+MAKEUP_RISK_TOTAL = MAKEUP_RISK_SCHEDULE[-1]["end_s"]
+
 
 def _pilot_phase(elapsed: float):
     """按 pilot 协议返回当前 (phase_key, label, freq)。phase_key 变化时才触发提示。"""
@@ -343,6 +424,37 @@ def _l2_phase(elapsed: float):
     return ("l2-end", "🖐 L2 核心动作完成，放松等待结束", 500)
 
 
+def _makeup_risk_phase(elapsed: float):
+    """Makeup-risk 最小补采协议提示。返回 (phase_key, label, freq)。"""
+    for idx, row in enumerate(MAKEUP_RISK_SCHEDULE):
+        if row["start_s"] <= elapsed < row["end_s"]:
+            remain = row["end_s"] - elapsed
+            if row["active"]:
+                if row["phase"] == "S2_tool_pinch":
+                    label = (f"💄 按压风险：{row['task']}｜{row['force_level']}｜"
+                             f"{L2_LEVEL_HINT.get(row['force_level'], '')}｜剩{remain:.0f}s")
+                    freq = 1400 if row["force_level"] == "重" else 1050
+                elif row["phase"] == "S3_powder_tap":
+                    label = f"🥁 打粉风险：{row['task']}｜剩{remain:.0f}s"
+                    freq = 1500 if row["force_level"] in ("重", "快") else 1000
+                elif row["phase"] == "S4_negative":
+                    label = f"🧪 误触发负样本：{row['task']}｜不要按压｜剩{remain:.0f}s"
+                    freq = 800
+                else:
+                    label = f"🖐 {row['task']}｜剩{remain:.0f}s"
+                    freq = 600
+            else:
+                if row["phase"] == "prep_next_trial":
+                    hint = L2_LEVEL_HINT.get(row["force_level"], "")
+                    label = (f"⏳ 准备：下一段 {row['target']}｜{row['force_level']}｜"
+                             f"{hint}｜先完全松开｜剩{remain:.0f}s")
+                else:
+                    label = f"🤲 放松/静息：{row['task']}｜剩{remain:.0f}s"
+                freq = 500
+            return (f"makeup-risk-{idx}", label, freq)
+    return ("makeup-risk-end", "🖐 Makeup-risk 核心动作完成，放松等待结束", 500)
+
+
 def _l2_adc_level(delta: float) -> str:
     """把相对静息基线的 FSR ADC 增量映射成人能看懂的力度提示。"""
     if delta >= 680:
@@ -382,6 +494,22 @@ def _write_l2_labels(out_dir: Path, name: str) -> Path:
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
         for row in L2_SCHEDULE:
+            out = dict(row)
+            out["start_s"] = f"{row['start_s']:.3f}"
+            out["end_s"] = f"{row['end_s']:.3f}"
+            w.writerow(out)
+    return label_path
+
+
+def _write_makeup_risk_labels(out_dir: Path, name: str) -> Path:
+    """保存 Makeup-risk 协议时间标签，字段兼容 Level 2 处理管线。"""
+    label_path = out_dir / f"{name}_labels.csv"
+    fields = ["start_s", "end_s", "phase", "task", "target", "force_level",
+              "expected_fsr", "active", "note"]
+    with open(label_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for row in MAKEUP_RISK_SCHEDULE:
             out = dict(row)
             out["start_s"] = f"{row['start_s']:.3f}"
             out["end_s"] = f"{row['end_s']:.3f}"
@@ -493,7 +621,8 @@ def _rate_and_quality(ts: np.ndarray, label: str):
 # ═══════════════════════════════════════════════════════════════════
 
 def collect(emg_port: str, force_port: str | None, duration: float, name: str, out_dir: Path,
-            beat: bool = False, pilot: bool = False, bstage: bool = False, l2: bool = False):
+            beat: bool = False, pilot: bool = False, bstage: bool = False, l2: bool = False,
+            makeup_risk: bool = False):
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # ── 打开腕带串口 ──
@@ -551,7 +680,14 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
 
     # 节拍提示状态（纯 UI，不影响数据/时间戳）
     prev_phase = None
-    if l2:
+    guided_force = l2 or makeup_risk
+    guided_baseline_sec = L2_BASELINE_SEC if l2 else MR_BASELINE_SEC
+    if makeup_risk:
+        print(f"\n  🥁 Makeup-risk 最小补采协议：约 {MAKEUP_RISK_TOTAL:.0f}s")
+        print("     S0 静息 → 化妆按压轻/正常/重 → 打粉轻/正常/重/快 → 负样本 → S5 静息")
+        print("     ✨ 目标只做“化妆按压风险检测”，不再采五指泛化。")
+        print("     ✨ 状态行会显示 ΔADC：轻=80~200，正常=250~450，重=500~650，超过680≈饱和。\n")
+    elif l2:
         print(f"\n  🥁 Level 2 小数据协议：约 {L2_TOTAL:.0f}s")
         print("     S0 静息 → S1 五指单指轻/正常/重 → S2 化妆捏持轻/正常/重")
         print("     → S3 打粉轻/正常/重/快 → S4 负样本（甩手/抬腕/屈腕等）→ S5 静息")
@@ -572,9 +708,12 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
     try:
         while time.perf_counter() - t_start < duration:
             # ── 节拍提示 ──
-            if beat or pilot or bstage or l2:
+            if beat or pilot or bstage or l2 or makeup_risk:
                 eb = time.perf_counter() - t_start
-                if l2:
+                if makeup_risk:
+                    phase, label, freq = _makeup_risk_phase(eb)
+                    beep_ms = 250
+                elif l2:
                     phase, label, freq = _l2_phase(eb)
                     beep_ms = 250
                 elif bstage:
@@ -669,9 +808,9 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
                                 force_rows.append((device_ms, time.perf_counter() - t0, adc8))
                                 force_count += 1
                                 latest_force_adc = adc8
-                                if l2:
-                                    elapsed_l2 = time.perf_counter() - t_start
-                                    if elapsed_l2 <= L2_BASELINE_SEC:
+                                if guided_force:
+                                    elapsed_guided = time.perf_counter() - t_start
+                                    if elapsed_guided <= guided_baseline_sec:
                                         l2_force_baseline_samples.append(adc8.copy())
                                         if len(l2_force_baseline_samples) >= 20:
                                             l2_force_baseline = np.percentile(
@@ -690,7 +829,7 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
                 elapsed = time.perf_counter() - t_start
                 print(f"  [{elapsed:.0f}s/{duration}s]  "
                       f"EMG:{emg_count}  IMU:{imu_count}  Force:{force_count}")
-                if l2:
+                if guided_force:
                     print(f"      {_format_l2_adc_status(latest_force_adc, l2_force_baseline)}")
                 last_status = time.perf_counter()
 
@@ -806,6 +945,9 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
     if l2:
         label_path = _write_l2_labels(out_dir, name)
         print(f"💾 保存 Level 2 标签 → {label_path}")
+    elif makeup_risk:
+        label_path = _write_makeup_risk_labels(out_dir, name)
+        print(f"💾 保存 Makeup-risk 标签 → {label_path}")
 
     # ── 数据质量报告（实测采样率 + 丢包，不假设固定 Hz）──
     print(f"\n{'─'*50}")
@@ -858,6 +1000,7 @@ def main():
 示例:
   python collect_sync.py --name session_01 --duration 25
   python collect_sync.py --name session_01 --duration 25 --emg-port COM4 --force-port COM5
+  python collect_sync.py --name makeup_risk_s01 --makeup-risk
   python collect_sync.py --list-ports
         """,
     )
@@ -876,6 +1019,8 @@ def main():
                         help="启用 B 阶段节奏提示（S0静息15s→S1五指独立自然力度15次→S2全手握力4次→S3静息15s，蜂鸣+文字）")
     parser.add_argument("--l2", action="store_true",
                         help="启用 Level 2 小数据节奏提示（五指/捏持/打粉/负样本），并保存 {name}_labels.csv")
+    parser.add_argument("--makeup-risk", action="store_true",
+                        help="启用化妆按压风险最小补采协议（按压/打粉/负样本），并保存 {name}_labels.csv")
     parser.add_argument("--list-ports", action="store_true", help="列出所有可用串口后退出")
     args = parser.parse_args()
 
@@ -883,12 +1028,14 @@ def main():
         list_ports()
         return
 
-    protocol_flags = [args.beat, args.pilot, args.bstage, args.l2]
+    protocol_flags = [args.beat, args.pilot, args.bstage, args.l2, args.makeup_risk]
     if sum(bool(x) for x in protocol_flags) > 1:
-        print("❌ --beat / --pilot / --bstage / --l2 一次只能选一个协议")
+        print("❌ --beat / --pilot / --bstage / --l2 / --makeup-risk 一次只能选一个协议")
         sys.exit(1)
 
-    if args.l2 and args.duration == 25.0:
+    if args.makeup_risk and args.duration == 25.0:
+        args.duration = MAKEUP_RISK_TOTAL
+    elif args.l2 and args.duration == 25.0:
         args.duration = L2_TOTAL
 
     emg_port = args.emg_port or auto_detect_cp2102()
@@ -935,6 +1082,7 @@ def main():
         pilot=args.pilot,
         bstage=args.bstage,
         l2=args.l2,
+        makeup_risk=args.makeup_risk,
     )
 
 
