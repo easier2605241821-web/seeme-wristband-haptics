@@ -38,6 +38,23 @@ DEFAULT_OUT_DIR = ROOT / "02_处理" / "data" / "l2_baseline"
 CLASSES = ["none", "light", "normal", "heavy", "fast"]
 CLASS_TO_ID = {c: i for i, c in enumerate(CLASSES)}
 LEVEL_TO_CLASS = {"轻": "light", "正常": "normal", "重": "heavy", "快": "fast"}
+NEGATIVE_CLASS = "none"
+
+
+def set_label_mode(mode: str) -> None:
+    """Select the target taxonomy before extracting labels."""
+    global CLASSES, CLASS_TO_ID, LEVEL_TO_CLASS, NEGATIVE_CLASS
+    if mode == "5class":
+        CLASSES = ["none", "light", "normal", "heavy", "fast"]
+        LEVEL_TO_CLASS = {"轻": "light", "正常": "normal", "重": "heavy", "快": "fast"}
+        NEGATIVE_CLASS = "none"
+    elif mode == "reminder":
+        CLASSES = ["ok", "remind"]
+        LEVEL_TO_CLASS = {"轻": "ok", "正常": "ok", "重": "remind", "快": "remind"}
+        NEGATIVE_CLASS = "ok"
+    else:
+        raise ValueError(f"unknown label mode: {mode}")
+    CLASS_TO_ID = {c: i for i, c in enumerate(CLASSES)}
 
 
 def _read_labels(path: Path) -> list[dict]:
@@ -57,10 +74,10 @@ def _window_label(row: dict, include_prep_none: bool) -> str | None:
     if row.get("phase") == "prep_next_trial" and not include_prep_none:
         return None
     if row.get("active") != "1":
-        return "none"
+        return NEGATIVE_CLASS
     if row.get("phase") == "S4_negative":
-        return "none"
-    return LEVEL_TO_CLASS.get(row.get("force_level", ""), "none")
+        return NEGATIVE_CLASS
+    return LEVEL_TO_CLASS.get(row.get("force_level", ""), NEGATIVE_CLASS)
 
 
 def _safe_pct(x: np.ndarray, q: float) -> float:
@@ -181,6 +198,29 @@ def _build_windows(
         raise RuntimeError("No usable windows extracted")
     feature_names = [f"f{i}" for i in range(len(feats[0]))]
     return np.stack(feats), np.asarray(y, dtype=np.int64), rows, feature_names
+
+
+def _build_many_windows(
+    names: list[str],
+    raw_dir: Path,
+    window_s: float,
+    stride_s: float,
+    include_prep_none: bool,
+) -> tuple[np.ndarray, np.ndarray, list[dict], list[str]]:
+    xs: list[np.ndarray] = []
+    ys: list[np.ndarray] = []
+    rows_all: list[dict] = []
+    feature_names: list[str] | None = None
+    for name in names:
+        x, y, rows, names_i = _build_windows(name, raw_dir, window_s, stride_s, include_prep_none)
+        xs.append(x)
+        ys.append(y)
+        rows_all.extend(rows)
+        if feature_names is None:
+            feature_names = names_i
+        elif feature_names != names_i:
+            raise RuntimeError("Feature schema mismatch between sessions")
+    return np.concatenate(xs, axis=0), np.concatenate(ys, axis=0), rows_all, feature_names or []
 
 
 def _split_by_segment(rows: list[dict], val_every: int) -> tuple[np.ndarray, np.ndarray]:
@@ -332,10 +372,36 @@ def run(
     model_kind: str,
     l2: float,
     max_iter: int,
+    train_names: list[str] | None = None,
+    test_names: list[str] | None = None,
+    label_mode: str = "5class",
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
-    x, y, rows, feature_names = _build_windows(name, raw_dir, window_s, stride_s, include_prep_none)
-    train_idx, val_idx = _split_by_segment(rows, val_every)
+    eval_label = "val"
+    if train_names or test_names:
+        if not train_names or not test_names:
+            raise RuntimeError("--train-names and --test-names must be used together")
+        run_id = f"{'_'.join(train_names)}_to_{'_'.join(test_names)}"
+        x_train, y_train, train_rows, feature_names = _build_many_windows(
+            train_names, raw_dir, window_s, stride_s, include_prep_none
+        )
+        x_val, y_val, val_rows, feature_names_val = _build_many_windows(
+            test_names, raw_dir, window_s, stride_s, include_prep_none
+        )
+        if feature_names != feature_names_val:
+            raise RuntimeError("Feature schema mismatch between train/test sessions")
+        x = np.concatenate([x_train, x_val], axis=0)
+        y = np.concatenate([y_train, y_val], axis=0)
+        rows = train_rows + val_rows
+        train_idx = np.arange(len(train_rows), dtype=np.int64)
+        val_idx = np.arange(len(train_rows), len(rows), dtype=np.int64)
+        eval_label = "test"
+    else:
+        run_id = name
+        x, y, rows, feature_names = _build_windows(name, raw_dir, window_s, stride_s, include_prep_none)
+        train_idx, val_idx = _split_by_segment(rows, val_every)
+    if label_mode != "5class":
+        run_id = f"{run_id}_{label_mode}"
     if len(train_idx) == 0 or len(val_idx) == 0:
         raise RuntimeError("Train/val split is empty; collect another session or adjust --val-every")
 
@@ -354,8 +420,8 @@ def run(
     cm_val, per_val, acc_val = _metrics(y[val_idx], pred_val)
 
     split = np.full(len(rows), "train", dtype=object)
-    split[val_idx] = "val"
-    win_csv = out_dir / f"{name}_windows.csv"
+    split[val_idx] = eval_label
+    win_csv = out_dir / f"{run_id}_windows.csv"
     with open(win_csv, "w", newline="", encoding="utf-8") as f:
         fields = list(rows[0].keys()) + ["split", "pred"]
         w = csv.DictWriter(f, fieldnames=fields)
@@ -369,10 +435,13 @@ def run(
             out["pred"] = CLASSES[int(pred_all[i])]
             w.writerow(out)
 
-    model_json = out_dir / f"{name}_{model_kind}_model.json"
+    model_json = out_dir / f"{run_id}_{model_kind}_model.json"
     with open(model_json, "w", encoding="utf-8") as f:
         json.dump({
-            "session": name,
+            "session": run_id,
+            "train_sessions": train_names or [name],
+            "test_sessions": test_names or [],
+            "label_mode": label_mode,
             "classes": CLASSES,
             "feature_names": feature_names,
             "window_s": window_s,
@@ -387,29 +456,33 @@ def run(
             "class_weight": model.get("class_weight", np.ones(len(CLASSES))).tolist(),
         }, f, ensure_ascii=False, indent=2)
 
-    png = out_dir / f"{name}_confusion.png"
+    png = out_dir / f"{run_id}_confusion.png"
     _write_confusion_png(cm_val, png)
 
-    report = out_dir / f"{name}_report.txt"
+    report = out_dir / f"{run_id}_report.txt"
     with open(report, "w", encoding="utf-8") as f:
-        f.write(f"Level 2 baseline classifier: {name}\n")
+        f.write(f"Level 2 baseline classifier: {run_id}\n")
         f.write("=" * 72 + "\n\n")
         f.write(f"Model: {model_kind} over 1s EMG+IMU features\n")
-        f.write("Split: segment-level holdout inside one session; use as smoke test, not final proof.\n\n")
+        f.write(f"Label mode: {label_mode}\n")
+        if test_names:
+            f.write(f"Split: cross-session train={train_names} test={test_names}.\n\n")
+        else:
+            f.write("Split: segment-level holdout inside one session; use as smoke test, not final proof.\n\n")
         f.write(f"Prep segments included as none: {include_prep_none}\n")
         if model_kind == "softmax":
             f.write(
                 f"Softmax optimizer: success={model.get('optimizer_success')} "
                 f"loss={model.get('loss', math.nan):.4f} message={model.get('optimizer_message')}\n"
             )
-        f.write(f"Windows: total={len(rows)}, train={len(train_idx)}, val={len(val_idx)}\n")
+        f.write(f"Windows: total={len(rows)}, train={len(train_idx)}, {eval_label}={len(val_idx)}\n")
         f.write(f"Train accuracy: {acc_train:.3f}\n")
-        f.write(f"Val accuracy:   {acc_val:.3f}\n\n")
-        f.write("Validation confusion matrix (rows=true, cols=pred):\n")
+        f.write(f"{eval_label.title()} accuracy:   {acc_val:.3f}\n\n")
+        f.write(f"{eval_label.title()} confusion matrix (rows=true, cols=pred):\n")
         f.write("," + ",".join(CLASSES) + "\n")
         for cname, row in zip(CLASSES, cm_val):
             f.write(cname + "," + ",".join(str(int(v)) for v in row) + "\n")
-        f.write("\nValidation per-class metrics:\n")
+        f.write(f"\n{eval_label.title()} per-class metrics:\n")
         for m in per_val:
             f.write(
                 f"  {m['class']}: precision={m['precision']:.3f}, "
@@ -417,7 +490,7 @@ def run(
             )
         f.write("\nNotes:\n")
         f.write("- If none vs heavy/fast is separable, Level 2 has enough signal for a demo reminder model.\n")
-        f.write("- Collect l2_s04 as a separate session before claiming generalization.\n")
+        f.write("- Cross-session results are the meaningful gate before building real-time reminder logic.\n")
 
     return {
         "report": report,
@@ -428,12 +501,18 @@ def run(
         "acc_val": acc_val,
         "n_train": len(train_idx),
         "n_val": len(val_idx),
+        "eval_label": eval_label,
+        "run_id": run_id,
     }
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Train a tiny Level 2 baseline classifier")
-    ap.add_argument("--name", required=True, help="session name, e.g. l2_s03")
+    ap.add_argument("--name", default=None, help="single session name, e.g. l2_s03")
+    ap.add_argument("--train-names", nargs="+", default=None,
+                    help="cross-session mode: one or more training sessions")
+    ap.add_argument("--test-names", nargs="+", default=None,
+                    help="cross-session mode: one or more held-out test sessions")
     ap.add_argument("--raw-dir", default=str(DEFAULT_RAW_DIR))
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
     ap.add_argument("--window-s", type=float, default=1.0)
@@ -442,12 +521,19 @@ def main() -> None:
     ap.add_argument("--include-prep-none", action="store_true",
                     help="include prep_next_trial windows as none; default excludes them because prep can contain early contact")
     ap.add_argument("--model", choices=["softmax", "centroid"], default="softmax")
+    ap.add_argument("--label-mode", choices=["5class", "reminder"], default="5class",
+                    help="5class = none/light/normal/heavy/fast; reminder = ok vs heavy-or-fast")
     ap.add_argument("--l2", type=float, default=0.02, help="softmax L2 regularization")
     ap.add_argument("--max-iter", type=int, default=500, help="softmax optimizer iterations")
     args = ap.parse_args()
+    if not args.name and not args.train_names:
+        ap.error("provide --name for single-session mode, or --train-names and --test-names for cross-session mode")
+    if bool(args.train_names) != bool(args.test_names):
+        ap.error("--train-names and --test-names must be used together")
+    set_label_mode(args.label_mode)
 
     result = run(
-        name=args.name,
+        name=args.name or "_cross_session",
         raw_dir=Path(args.raw_dir),
         out_dir=Path(args.out_dir),
         window_s=args.window_s,
@@ -457,12 +543,15 @@ def main() -> None:
         model_kind=args.model,
         l2=args.l2,
         max_iter=args.max_iter,
+        train_names=args.train_names,
+        test_names=args.test_names,
+        label_mode=args.label_mode,
     )
-    print(f"\nLevel 2 baseline: {args.name}")
+    print(f"\nLevel 2 baseline: {result['run_id']}")
     print(f"  train windows: {result['n_train']}")
-    print(f"  val windows:   {result['n_val']}")
+    print(f"  {result['eval_label']} windows:   {result['n_val']}")
     print(f"  train acc:     {result['acc_train']:.3f}")
-    print(f"  val acc:       {result['acc_val']:.3f}")
+    print(f"  {result['eval_label']} acc:       {result['acc_val']:.3f}")
     print(f"  report      -> {result['report']}")
     print(f"  windows csv -> {result['windows_csv']}")
     print(f"  model       -> {result['model_json']}")
