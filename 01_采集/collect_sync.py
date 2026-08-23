@@ -161,6 +161,15 @@ L2_TAP_TASKS = [
     ("快速连续拍", "快"),
 ]
 L2_NEGATIVE_TASKS = ["自然悬放", "轻甩手", "抬腕", "屈腕", "张手", "旋腕"]
+L2_INITIAL_REST_SEC = 20.0
+L2_PREP_SEC = 3.0
+L2_SINGLE_SEC = 4.0
+L2_PINCH_SEC = 4.0
+L2_TAP_SEC = 6.0
+L2_NEGATIVE_SEC = 8.0
+L2_FINAL_REST_SEC = 15.0
+L2_BASELINE_SEC = 15.0
+L2_DISPLAY_CHANNELS = [("A0小", 0), ("A1无", 1), ("A2中", 2), ("A3食", 3), ("A4拇", 4)]
 
 
 def _build_l2_schedule() -> list[dict]:
@@ -184,34 +193,40 @@ def _build_l2_schedule() -> list[dict]:
         })
         t += duration
 
-    add(20.0, "S0_rest", "静息 baseline", active=0, note="手腕放松平放，五指不要用力")
+    def prep(next_task: str, target: str = "", force_level: str = "",
+             expected_fsr: str = "", note: str = ""):
+        add(L2_PREP_SEC, "prep_next_trial", "准备下一段", target, force_level, expected_fsr,
+            0, note or f"下一段：{next_task}，先完全松开并找准目标力度")
+
+    add(L2_INITIAL_REST_SEC, "S0_rest", "静息 baseline", active=0, note="手腕放松平放，五指不要用力")
 
     for rep in range(3):
         for finger in L2_SINGLE_FINGERS:
             for level in L2_LEVELS:
-                add(3.0, "S1_single_finger", "单指按压", finger, level, L2_FINGER_CH[finger],
+                prep("单指按压", finger, level, L2_FINGER_CH[finger],
+                     f"下一段只按{finger}，力度={level}")
+                add(L2_SINGLE_SEC, "S1_single_finger", "单指按压", finger, level, L2_FINGER_CH[finger],
                     1, f"第{rep + 1}轮：只按{finger}，力度={level}")
-                add(2.0, "rest_between_trials", "放松", active=0, note="完全松开，准备下一次")
 
     for rep in range(3):
         for task, fsr in L2_PINCH_TASKS:
             for level in L2_LEVELS:
-                add(3.0, "S2_tool_pinch", task, task, level, fsr, 1,
+                prep(task, task, level, fsr, f"下一段模拟拿笔/刷具，力度={level}")
+                add(L2_PINCH_SEC, "S2_tool_pinch", task, task, level, fsr, 1,
                     f"第{rep + 1}轮：模拟拿笔/刷具，力度={level}")
-                add(2.0, "rest_between_trials", "放松", active=0, note="完全松开，准备下一次")
 
     for rep in range(3):
         for task, level in L2_TAP_TASKS:
-            add(5.0, "S3_powder_tap", task, "粉扑/粉刷", level, "IMU+A0-A4", 1,
+            prep(task, "粉扑/粉刷", level, "IMU+A0-A4", f"下一段{task}")
+            add(L2_TAP_SEC, "S3_powder_tap", task, "粉扑/粉刷", level, "IMU+A0-A4", 1,
                 f"第{rep + 1}轮：{task}")
-            add(3.0, "rest_between_trials", "放松", active=0, note="手停住，准备下一段")
 
     for task in L2_NEGATIVE_TASKS:
-        add(8.0, "S4_negative", task, task, "负样本", "", 1,
+        prep(task, task, "负样本", "", f"下一段{task}，自然做，不要刻意用力")
+        add(L2_NEGATIVE_SEC, "S4_negative", task, task, "负样本", "", 1,
             "这是不该触发过重提醒的动作")
-        add(2.0, "rest_between_trials", "放松", active=0, note="回到静止")
 
-    add(15.0, "S5_rest", "静息结尾", active=0, note="放松不动，作为结尾 baseline")
+    add(L2_FINAL_REST_SEC, "S5_rest", "静息结尾", active=0, note="放松不动，作为结尾 baseline")
     return rows
 
 
@@ -317,10 +332,45 @@ def _l2_phase(elapsed: float):
                     label = f"🖐 {row['task']}｜剩{remain:.0f}s"
                     freq = 600
             else:
-                label = f"🤲 L2 放松/静息：{row['task']}｜剩{remain:.0f}s"
+                if row["phase"] == "prep_next_trial":
+                    hint = L2_LEVEL_HINT.get(row["force_level"], "")
+                    label = (f"⏳ L2 准备：下一段 {row['target']}｜{row['force_level']}｜"
+                             f"{hint}｜先完全松开｜剩{remain:.0f}s")
+                else:
+                    label = f"🤲 L2 放松/静息：{row['task']}｜剩{remain:.0f}s"
                 freq = 500
             return (f"l2-{idx}", label, freq)
     return ("l2-end", "🖐 L2 核心动作完成，放松等待结束", 500)
+
+
+def _l2_adc_level(delta: float) -> str:
+    """把相对静息基线的 FSR ADC 增量映射成人能看懂的力度提示。"""
+    if delta >= 680:
+        return "饱和"
+    if delta >= 500:
+        return "重"
+    if delta >= 250:
+        return "正常"
+    if delta >= 80:
+        return "轻"
+    return "静/太轻"
+
+
+def _format_l2_adc_status(latest_adc: np.ndarray | None, baseline_adc: np.ndarray | None) -> str:
+    """每秒状态行的 A0-A4 实时 ADC 显示。"""
+    if latest_adc is None:
+        return "ADC: 等待 FSR..."
+
+    if baseline_adc is None:
+        raw = " ".join(f"{name}:{latest_adc[ch]:.0f}" for name, ch in L2_DISPLAY_CHANNELS)
+        return f"ADC原始 {raw}（正在建立静息基线）"
+
+    deltas = latest_adc - baseline_adc
+    parts = " ".join(f"{name}:{max(0.0, deltas[ch]):.0f}" for name, ch in L2_DISPLAY_CHANNELS)
+    best_name, best_ch = max(L2_DISPLAY_CHANNELS, key=lambda item: deltas[item[1]])
+    best_delta = max(0.0, float(deltas[best_ch]))
+    level = _l2_adc_level(best_delta)
+    return f"ΔADC {parts} | 当前 {best_name} +{best_delta:.0f} [{level}]"
 
 
 def _write_l2_labels(out_dir: Path, name: str) -> Path:
@@ -475,6 +525,10 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
     last_status = time.perf_counter()
     emg_count = imu_count = force_count = 0
     emg_rx_idx = imu_rx_idx = 0  # host 侧接收序号（非 device packet ID）
+    latest_force_adc: np.ndarray | None = None
+    l2_force_baseline_samples: list[np.ndarray] = []
+    l2_force_baseline: np.ndarray | None = None
+    l2_force_baseline_frozen = False
 
     # ── 倒计时提示 ──
     print(f"\n{'='*55}")
@@ -500,6 +554,7 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
         print("     S0 静息 → S1 五指单指轻/正常/重 → S2 化妆捏持轻/正常/重")
         print("     → S3 打粉轻/正常/重/快 → S4 负样本（甩手/抬腕/屈腕等）→ S5 静息")
         print("     ✨ FSR A0-A4 是标签；EMG 8ch 不需要人工对应手指。\n")
+        print("     ✨ 状态行会显示 ΔADC：轻=80~200，正常=250~450，重=500~650，超过680≈饱和。\n")
     elif bstage:
         print(f"\n  🥁 B 阶段协议：S0 静息{BSTAGE_REST:.0f}s → S1 五指独立自然力度{BSTAGE_S1_N}次"
               f"(每指{BSTAGE_S1_TRIAL:.0f}s×{BSTAGE_S1_ROUNDS}轮) → S2 全手握力{BSTAGE_S2_N}次"
@@ -601,6 +656,20 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
                                 adc8 = np.array([float(p) for p in parts[1:]], dtype=np.float32)
                                 force_rows.append((device_ms, time.perf_counter() - t0, adc8))
                                 force_count += 1
+                                latest_force_adc = adc8
+                                if l2:
+                                    elapsed_l2 = time.perf_counter() - t_start
+                                    if elapsed_l2 <= L2_BASELINE_SEC:
+                                        l2_force_baseline_samples.append(adc8.copy())
+                                        if len(l2_force_baseline_samples) >= 20:
+                                            l2_force_baseline = np.percentile(
+                                                np.stack(l2_force_baseline_samples), 5, axis=0
+                                            ).astype(np.float32)
+                                    elif not l2_force_baseline_frozen and l2_force_baseline_samples:
+                                        l2_force_baseline = np.percentile(
+                                            np.stack(l2_force_baseline_samples), 5, axis=0
+                                        ).astype(np.float32)
+                                        l2_force_baseline_frozen = True
                             except ValueError:
                                 pass
 
@@ -609,6 +678,8 @@ def collect(emg_port: str, force_port: str | None, duration: float, name: str, o
                 elapsed = time.perf_counter() - t_start
                 print(f"  [{elapsed:.0f}s/{duration}s]  "
                       f"EMG:{emg_count}  IMU:{imu_count}  Force:{force_count}")
+                if l2:
+                    print(f"      {_format_l2_adc_status(latest_force_adc, l2_force_baseline)}")
                 last_status = time.perf_counter()
 
     except KeyboardInterrupt:
