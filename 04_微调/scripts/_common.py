@@ -18,7 +18,7 @@ def read_split(name_or_path: str) -> list[Path]:
     if not p.exists():
         p = ROOT / "data" / "splits" / name_or_path
     sessions = []
-    for line in p.read_text().splitlines():
+    for line in p.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line:
             continue

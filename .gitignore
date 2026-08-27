@@ -6,6 +6,11 @@ __pycache__/
 venv/
 env/
 
+# ── Windows / editor ──
+.vscode/
+.idea/
+Desktop.ini
+
 # ── 模型权重（来自 ForceBand 官方开源仓库，体积大，需自行复制）──
 04_微调/checkpoints/
 
@@ -19,6 +24,8 @@ Thumbs.db
 
 # ── 训练日志（lightning 1.6G，不入库）──
 04_微调/lightning_logs/
+04_微调/results/
+04_微调/data/splits_weili/*_l2_smoke.txt
 
 # ── 处理阶段产生的数据（持续增长，不入库）──
 02_处理/data/
@@ -26,6 +33,8 @@ Thumbs.db
 # ── Arduino 构建产物 ──
 01_采集/arduino/**/.pio/
 01_采集/arduino/**/build/
+01_采集/arduino/**/*.elf
+*.elf
 
 # ── 本地工作记忆/状态（不入库）──
 .workbuddy/
@@ -38,3 +47,17 @@ Thumbs.db
 
 # ── 标定产物 ──
 01_采集/calib/*.npz
+
+# ── 大体积/交付包文件：放发布包或网盘，不放普通 Git 历史 ──
+*.zip
+*.rar
+*.7z
+*.exe
+*.dll
+*.whl
+*.docx
+*.xlsx
+*.pdf
+*.png
+*.jpg
+*.jpeg

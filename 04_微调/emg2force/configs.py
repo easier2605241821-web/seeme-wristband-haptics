@@ -60,7 +60,7 @@ class ModelConfig:
 def _load_data() -> dict:
     if _CONFIG_FILE.exists():
         try:
-            return json.loads(_CONFIG_FILE.read_text())
+            return json.loads(_CONFIG_FILE.read_text(encoding="utf-8"))
         except Exception as e:  # noqa: BLE001
             log.warning("Could not read %s (%s); using built-in defaults.", _CONFIG_FILE, e)
     return _BUILTIN

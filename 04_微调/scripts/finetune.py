@@ -21,6 +21,7 @@ backbone id) that ``scripts/evaluate.py`` can load directly.
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 import pytorch_lightning as pl
@@ -31,6 +32,10 @@ from pytorch_lightning.loggers import TensorBoardLogger
 from _common import ROOT, read_split
 from emg2force import DEFAULT_MODEL, Emg2ForceDataModule, Emg2ForceModule, get_config, list_models
 from emg2force.model import build_force_model
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 
 def compute_adc_response_scale(sessions: list[Path], percentile: float = 99.0) -> float:
@@ -88,6 +93,8 @@ def main() -> None:
     ap.add_argument("--name", default="emg2force_finetune")
     ap.add_argument("--freeze-backbone", action=argparse.BooleanOptionalAction, default=True,
                     help="freeze DINO backbone; train only conv+transformer+head (default: freeze)")
+    ap.add_argument("--freeze-encoder", action=argparse.BooleanOptionalAction, default=False,
+                    help="freeze Transformer encoder; train only conv adapter + output head")
     ap.add_argument("--adc-response-scale", type=float, default=None,
                     help="label scale: label=(ADC_rel-offset)/scale. None (default) = auto → "
                          "percentile(ADC_rel, 99) over TRAIN sessions, normalizing the target "
@@ -169,17 +176,23 @@ def main() -> None:
     missing, unexpected = model.load_state_dict(state, strict=False)
     print(f"loaded pretrained weights ({len(state)} tensors; "
           f"missing={len(missing)}, unexpected={len(unexpected)})")
+    if args.freeze_encoder:
+        for p in model.model.network.encoder.parameters():
+            p.requires_grad = False
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total = sum(p.numel() for p in model.parameters())
     print(f"trainable params: {trainable:,} / {total:,} "
           f"({100 * trainable / max(1, total):.1f}%)  "
-          f"[freeze_backbone={args.freeze_backbone}, ADC_response_scale={adc_response_scale:.1f}]")
+          f"[freeze_backbone={args.freeze_backbone}, freeze_encoder={args.freeze_encoder}, "
+          f"ADC_response_scale={adc_response_scale:.1f}]")
 
+    monitor_metric = "train_loss" if args.max_steps > 0 else "val_loss"
     callbacks = [
-        ModelCheckpoint(monitor="val_loss", mode="min", save_top_k=1,
-                        filename="best-{epoch:02d}-{val_loss:.2f}", save_last=True),
-        EarlyStopping(monitor="val_loss", mode="min", patience=20, verbose=True),
+        ModelCheckpoint(monitor=monitor_metric, mode="min", save_top_k=1,
+                        filename=f"best-{{epoch:02d}}-{{{monitor_metric}:.2f}}", save_last=True),
     ]
+    if args.max_steps <= 0:
+        callbacks.append(EarlyStopping(monitor="val_loss", mode="min", patience=20, verbose=True))
     trainer = pl.Trainer(
         max_epochs=args.epochs, callbacks=callbacks,
         logger=TensorBoardLogger(args.out, name=args.name),

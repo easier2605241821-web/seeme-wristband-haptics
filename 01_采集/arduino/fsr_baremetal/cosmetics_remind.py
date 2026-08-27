@@ -3,6 +3,25 @@
 """
 化妆动作力度实时提醒【捏压 + 打粉 双逻辑合一版】
 
+这个文件是“规则阈值版”实时提醒脚本，不加载训练好的模型。它做的事情是：
+1) 从腕带串口读取 EMG + IMU；
+2) 先做 3 秒静息标定；
+3) 用 EMG ratio 判断捏压力度，用 IMU a_dyn 判断打粉冲击；
+4) 把判断结果转换成 Nano 马达的 0/1/2/3 档震动命令。
+
+术语表：
+  EMG = Electromyography，肌电信号。这里是腕带的 8 通道肌肉电信号。
+  IMU = Inertial Measurement Unit，惯性测量单元。这里主要用三轴加速度判断拍粉冲击。
+  RMS = Root Mean Square，均方根。用来描述一段 EMG 窗口的整体能量。
+  EMA = Exponential Moving Average，指数滑动平均。用来平滑 ratio，减少单次尖峰误触。
+  Haptic = 触觉反馈。这里就是马达震动的强弱、长短、单震/双震节奏。
+  semantic haptic = 语义化触觉反馈。不同原因用不同震动节奏表达，例如重捏持续震、
+                    打粉过重单震、打粉过快双震。
+  legacy haptic = 旧版触觉反馈。内部判断几档，马达就直接按几档输出。
+  ratio_raw = 当前 EMG 窗口刚算出的原始力度分数，反应快但更抖。
+  ratio = 对 ratio_raw 做 EMA 平滑后的力度分数，实际分档更主要看它。
+  emg_score = 多通道 EMG 融合方式：max 取最高通道，top2/top3 取最高 2/3 个通道平均。
+
 一个进程同时占用腕带串口(COM4)，同时检测两类化妆动作，任一触发即震动提醒：
 
   ┌─ 捏压（拇指/食指/中指捏工具、持续手用力）── EMG 力度检测（持续震动）
@@ -27,9 +46,9 @@
   ACC_SCALE = 0.0005978 → m/s²；静止时 acc 合成幅值 ≈ 9.72（实测，见 IMU 解析修正报告）
 
 记录（每次运行生成三个文件，路径会打印）：
-  data/vib_log/cosmetic_YYYYMMDD_HHMMSS.csv           时间序列(20Hz)：EMG ratio + 打粉冲击 + 输出档
-  data/vib_log/cosmetic_YYYYMMDD_HHMMSS_events.csv    事件：emg 命令 / tap 冲击
-  data/vib_log/cosmetic_YYYYMMDD_HHMMSS_baseline.txt  标定基线 + 全部阈值参数
+  data/vib_log/cosmetic_YYYYMMDD_HHMMSS.csv           时间序列(20Hz)：EMG ratio + IMU 冲击 + 触觉/马达输出
+  data/vib_log/cosmetic_YYYYMMDD_HHMMSS_events.csv    事件：tap 原始冲击 / haptic_pattern 触觉节奏 / emg_state 内部档位 / motor 马达命令
+  data/vib_log/cosmetic_YYYYMMDD_HHMMSS_baseline.txt  标定基线 + 全部阈值参数 + 日志字段说明
   运行结束打印稳定性报告 + 打粉冲击峰值分布（帮你定 tap 阈值）。
 
 用法：
@@ -177,12 +196,23 @@ def main():
     base_path = out_dir / f"cosmetic_{tag}_baseline.txt"
     csv_file = open(csv_path, "w", newline="", encoding="utf-8")
     csv_w = csv.writer(csv_file)
+    # CSV 字段说明：
+    #   ratio       = EMA 平滑后的 EMG 力度分数，用于稳定分档。
+    #   ratio_raw   = 当前窗口原始 EMG 力度分数，适合排查尖峰。
+    #   emg_level   = EMG 内部判断档位，不一定等于最终马达输出。
+    #   haptic_level= 当前触觉节奏(pattern)输出档位；它不是原始 tap 事件等级。
+    #   out_level   = 最终发给 Nano 马达的档位，0/1/2/3 = 关/弱/中/强。
     csv_w.writerow(["t", "emg_peak_uv", "ratio", "ratio_raw", "emg_level",
-                    "acc_mag", "a_dyn", "tap_peak", "tap_level", "out_level",
+                    "acc_mag", "a_dyn", "tap_peak", "haptic_level", "out_level", "haptic_name",
                     "ch0", "ch1", "ch2", "ch3", "ch4", "ch5", "ch6", "ch7"])
     csv_file.flush()
     evt_file = open(evt_path, "w", newline="", encoding="utf-8")
     evt_w = csv.writer(evt_file)
+    # events.csv 的 source：
+    #   tap            = 一次原始 IMU 冲击事件，level 是按 tap-lo/mid/hi 分出的冲击档位。
+    #   haptic_pattern = 启动一段语义化触觉节奏，level 是节奏名称。
+    #   emg_state      = EMG 内部档位变化，level 是新的 EMG 档位。
+    #   motor          = 实际发给 Nano 的马达命令，level 是 0/1/2/3。
     evt_w.writerow(["t", "source", "level", "detail"])
     evt_file.flush()
     print(f"[记录] 时间序列 → {csv_path}")
@@ -201,7 +231,8 @@ def main():
     def send(cmd: str):
         try:
             ser_nano.write(cmd.encode("ascii"))
-            evt_w.writerow([f"{time.perf_counter() - t0:.4f}", "emg", cmd, ""])
+            evt_w.writerow([f"{time.perf_counter() - t0:.4f}", "motor", cmd,
+                            "sent_to_nano; 0/1/2/3=off/weak/mid/strong"])
             evt_file.flush()
         except Exception as e:
             print(f"[串口] 发命令失败: {e}")
@@ -309,6 +340,17 @@ def main():
                  f"tap_cooldown_ms={args.tap_cooldown_ms}\n")
         bf.write(f"haptic_style={args.haptic_style}\n")
         bf.write(f"rate_window_s={args.rate_window_s} rate_n={args.rate_n}\n")
+        bf.write("\n[log_schema]\n")
+        bf.write("csv.ratio=EMA-smoothed EMG strength used for stable level decisions\n")
+        bf.write("csv.ratio_raw=raw EMG strength from the current sliding window\n")
+        bf.write("csv.emg_level=internal EMG level after smoothing/confirm/release\n")
+        bf.write("csv.haptic_level=current haptic pattern output level, not the raw tap level\n")
+        bf.write("csv.haptic_name=current haptic pattern name when semantic haptics is active\n")
+        bf.write("csv.out_level=final motor command level sent to Nano, 0/1/2/3=off/weak/mid/strong\n")
+        bf.write("events.tap=raw IMU impact event; level is derived from tap-lo/mid/hi\n")
+        bf.write("events.haptic_pattern=semantic vibration pattern start; level is the pattern name\n")
+        bf.write("events.emg_state=internal EMG level transition\n")
+        bf.write("events.motor=actual Nano motor command\n")
     print(f"[记录] 标定基线 → {base_path}\n")
 
     # ── 引导模式：动作时间表（每段前 3s 缓冲切换） ──
@@ -402,7 +444,7 @@ def main():
         pattern_priority = priority
         pattern_level = 0
         pattern_until = now
-        evt_w.writerow([f"{now - t0:.4f}", "pattern", name,
+        evt_w.writerow([f"{now - t0:.4f}", "haptic_pattern", name,
                         " ".join(f"{lv}:{dur:.3f}" for lv, dur in segments)])
         evt_file.flush()
 
@@ -427,6 +469,9 @@ def main():
         level_since = now
         last_change = now
         switch_count += 1
+        evt_w.writerow([f"{now - t0:.4f}", "emg_state", str(new_level),
+                        "internal EMG level after ratio/EMA/confirm/release"])
+        evt_file.flush()
 
     def level_from(strength, lo, mid, hi):
         if strength >= hi:
@@ -636,7 +681,7 @@ def main():
                 csv_w.writerow([f"{now - t0:.4f}", f"{emg_peak:.2f}", f"{s_smooth:.3f}",
                                 f"{strength:.3f}", cur_level,
                                 f"{last_acc_mag:.2f}", f"{last_a_dyn:.2f}",
-                                f"{tap_peak:.2f}", pattern_out, out_level]
+                                f"{tap_peak:.2f}", pattern_out, out_level, pattern_name]
                                + [f"{v:.1f}" for v in peak_all])
                 csv_file.flush()
                 mem_rows.append((now - t0, s_smooth, last_a_dyn, emg_peak,
